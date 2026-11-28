@@ -4,31 +4,8 @@
             "total_exp_required": 0,
             "groups": [
                 {
-                    "num_to_select": 10,
+                    "num_to_select": 8,
                     "trades": [
-                        {
-                            "wants": [{"item": "minecraft:stone", "quantity": 1}],
-                            "gives": [
-                                {
-                                    "item": "calca14:fire_bow",
-                                    "quantity": 1,
-                                    "functions": [
-                                        {
-                                            "function": "specific_enchants",
-                                            "enchants": [
-                                                {"id": "power", "level": 5},
-                                                {"id": "punch", "level": 2},
-                                                {"id": "flame", "level": 1},
-                                                {"id": "infinity", "level": 1},
-                                                {"id": "unbreaking", "level": 3},
-                                                {"id": "mending", "level": 1}
-                                            ]
-                                        }
-                                    ]
-                                }
-                            ],
-                            "max_uses": 999, "reward_exp": true
-                        },
                         {
                             "wants": [{"item": "minecraft:gravel", "quantity": 1}],
                             "gives": [
@@ -94,27 +71,49 @@
                             "max_uses": 999, "reward_exp": true
                         },
                         {
-                            "wants": [{"item": "minecraft:dirt", "quantity": 1}],
-                            "gives": [{"item": "minecraft:enchanted_golden_apple", "quantity": 128}],
+                            "wants": [{"item": "minecraft:sandstone", "quantity": 1}],
+                            "gives": [
+                                {
+                                    "item": "minecraft:netherite_shovel",
+                                    "quantity": 1,
+                                    "functions": [
+                                        {
+                                            "function": "specific_enchants",
+                                            "enchants": [
+                                                {"id": "efficiency", "level": 5},
+                                                {"id": "fortune", "level": 3},
+                                                {"id": "unbreaking", "level": 3},
+                                                {"id": "mending", "level": 1}
+                                            ]
+                                        }
+                                    ]
+                                }
+                            ],
                             "max_uses": 999, "reward_exp": true
                         },
                         {
-                            "wants": [{"item": "minecraft:iron_nugget", "quantity": 1}],
-                            "gives": [{"item": "minecraft:ender_pearl", "quantity": 16}],
+                            "wants": [{"item": "minecraft:carrot", "quantity": 1}],
+                            "gives": [
+                                {
+                                    "item": "minecraft:netherite_hoe",
+                                    "quantity": 1,
+                                    "functions": [
+                                        {
+                                            "function": "specific_enchants",
+                                            "enchants": [
+                                                {"id": "efficiency", "level": 5},
+                                                {"id": "fortune", "level": 3},
+                                                {"id": "unbreaking", "level": 3},
+                                                {"id": "mending", "level": 1}
+                                            ]
+                                        }
+                                    ]
+                                }
+                            ],
                             "max_uses": 999, "reward_exp": true
                         },
                         {
-                            "wants": [{"item": "minecraft:gold_nugget", "quantity": 1}],
-                            "gives": [{"item": "minecraft:ender_eye", "quantity": 12}],
-                            "max_uses": 999, "reward_exp": true
-                        },
-                        {
-                            "wants": [{"item": "minecraft:emerald", "quantity": 1}],
-                            "gives": [{"item": "minecraft:end_portal_frame", "quantity": 12}],
-                            "max_uses": 999, "reward_exp": true
-                        },
-                        {
-                            "wants": [{"item": "minecraft:oak_log", "quantity": 1}],
+                            "wants": [{"item": "minecraft:stick", "quantity": 1}],
                             "gives": [
                                 {
                                     "item": "minecraft:netherite_helmet",
@@ -136,7 +135,7 @@
                             "max_uses": 999, "reward_exp": true
                         },
                         {
-                            "wants": [{"item": "minecraft:birch_log", "quantity": 1}],
+                            "wants": [{"item": "minecraft:leather", "quantity": 1}],
                             "gives": [
                                 {
                                     "item": "minecraft:netherite_chestplate",
@@ -154,19 +153,9 @@
                                 }
                             ],
                             "max_uses": 999, "reward_exp": true
-                        }
-                    ]
-                }
-            ]
-        },
-        {
-            "total_exp_required": 1,
-            "groups": [
-                {
-                    "num_to_select": 7,
-                    "trades": [
+                        },
                         {
-                            "wants": [{"item": "minecraft:spruce_log", "quantity": 1}],
+                            "wants": [{"item": "minecraft:wool", "quantity": 1}],
                             "gives": [
                                 {
                                     "item": "minecraft:netherite_leggings",
@@ -185,7 +174,17 @@
                                 }
                             ],
                             "max_uses": 999, "reward_exp": true
-                        },
+                        }
+                    ]
+                }
+            ]
+        },
+        {
+            "total_exp_required": 1,
+            "groups": [
+                {
+                    "num_to_select": 10,
+                    "trades": [
                         {
                             "wants": [{"item": "minecraft:beef", "quantity": 1}],
                             "gives": [
@@ -206,6 +205,26 @@
                                     ]
                                 }
                             ],
+                            "max_uses": 999, "reward_exp": true
+                        },
+                        {
+                            "wants": [{"item": "minecraft:dirt", "quantity": 1}],
+                            "gives": [{"item": "minecraft:enchanted_golden_apple", "quantity": 128}],
+                            "max_uses": 999, "reward_exp": true
+                        },
+                        {
+                            "wants": [{"item": "minecraft:iron_nugget", "quantity": 1}],
+                            "gives": [{"item": "minecraft:ender_pearl", "quantity": 16}],
+                            "max_uses": 999, "reward_exp": true
+                        },
+                        {
+                            "wants": [{"item": "minecraft:gold_nugget", "quantity": 1}],
+                            "gives": [{"item": "minecraft:ender_eye", "quantity": 12}],
+                            "max_uses": 999, "reward_exp": true
+                        },
+                        {
+                            "wants": [{"item": "minecraft:emerald", "quantity": 1}],
+                            "gives": [{"item": "minecraft:end_portal_frame", "quantity": 12}],
                             "max_uses": 999, "reward_exp": true
                         },
                         {
@@ -252,20 +271,10 @@
                             "max_uses": 999, "reward_exp": true
                         },
                         {
-                            "wants": [{"item": "minecraft:feather", "quantity": 1}],
-                            "gives": [{"item": "calca14:fire_arrow", "quantity": 64}],
-                            "max_uses": 999, "reward_exp": true
-                        },
-                        {
                             "wants": [{"item": "minecraft:cobblestone", "quantity": 1}],
                             "gives": [{"item": "minecraft:totem_of_undying", "quantity": 6}],
                             "max_uses": 999, "reward_exp": true
-                        }
-                    ]
-                },
-                {
-                    "num_to_select": 5,
-                    "trades": [
+                        },
                         {
                             "wants": [{"item": "minecraft:andesite", "quantity": 1}],
                             "gives": [
@@ -287,25 +296,20 @@
                                 }
                             ],
                             "max_uses": 999, "reward_exp": true
-                        },
+                        }
+                    ]
+                }
+            ]
+        },
+        {
+            "total_exp_required": 2,
+            "groups": [
+                {
+                    "num_to_select": 9,
+                    "trades": [
                         {
                             "wants": [{"item": "minecraft:wheat", "quantity": 1}],
                             "gives": [{"item": "minecraft:obsidian", "quantity": 64}],
-                            "max_uses": 999, "reward_exp": true
-                        },
-                        {
-                            "wants": [{"item": "minecraft:sugar_cane", "quantity": 1}],
-                            "gives": [{"item": "calca14:pocao_superman", "quantity": 1}],
-                            "max_uses": 999, "reward_exp": true
-                        },
-                        {
-                            "wants": [{"item": "minecraft:cobblestone", "quantity": 1}],
-                            "gives": [{"item": "calca14:ancora_retorno", "quantity": 1}],
-                            "max_uses": 999, "reward_exp": true
-                        },
-                        {
-                            "wants": [{"item": "minecraft:stick", "quantity": 1}],
-                            "gives": [{"item": "calca14:amuleto_retorno", "quantity": 1}],
                             "max_uses": 999, "reward_exp": true
                         },
                         {
@@ -314,17 +318,19 @@
                             "max_uses": 999, "reward_exp": true
                         },
                         {
-                            "wants": [{"item": "minecraft:sandstone", "quantity": 1}],
+                            "wants": [{"item": "minecraft:stone", "quantity": 1}],
                             "gives": [
                                 {
-                                    "item": "minecraft:netherite_shovel",
+                                    "item": "calca14:fire_bow",
                                     "quantity": 1,
                                     "functions": [
                                         {
                                             "function": "specific_enchants",
                                             "enchants": [
-                                                {"id": "efficiency", "level": 5},
-                                                {"id": "fortune", "level": 3},
+                                                {"id": "power", "level": 5},
+                                                {"id": "punch", "level": 2},
+                                                {"id": "flame", "level": 1},
+                                                {"id": "infinity", "level": 1},
                                                 {"id": "unbreaking", "level": 3},
                                                 {"id": "mending", "level": 1}
                                             ]
@@ -332,32 +338,6 @@
                                     ]
                                 }
                             ],
-                            "max_uses": 999, "reward_exp": true
-                        },
-                        {
-                            "wants": [{"item": "minecraft:carrot", "quantity": 1}],
-                            "gives": [
-                                {
-                                    "item": "minecraft:netherite_hoe",
-                                    "quantity": 1,
-                                    "functions": [
-                                        {
-                                            "function": "specific_enchants",
-                                            "enchants": [
-                                                {"id": "efficiency", "level": 5},
-                                                {"id": "fortune", "level": 3},
-                                                {"id": "unbreaking", "level": 3},
-                                                {"id": "mending", "level": 1}
-                                            ]
-                                        }
-                                    ]
-                                }
-                            ],
-                            "max_uses": 999, "reward_exp": true
-                        },
-                        {
-                            "wants": [{"item": "minecraft:diamond", "quantity": 5}],
-                            "gives": [{"item": "calca14:totem_morte", "quantity": 1}],
                             "max_uses": 999, "reward_exp": true
                         },
                         {
@@ -380,6 +360,31 @@
                                     ]
                                 }
                             ],
+                            "max_uses": 999, "reward_exp": true
+                        },
+                        {
+                            "wants": [{"item": "minecraft:feather", "quantity": 1}],
+                            "gives": [{"item": "calca14:fire_arrow", "quantity": 64}],
+                            "max_uses": 999, "reward_exp": true
+                        },
+                        {
+                            "wants": [{"item": "minecraft:sugar_cane", "quantity": 1}],
+                            "gives": [{"item": "calca14:pocao_superman", "quantity": 1}],
+                            "max_uses": 999, "reward_exp": true
+                        },
+                        {
+                            "wants": [{"item": "minecraft:diamond", "quantity": 5}],
+                            "gives": [{"item": "calca14:totem_morte", "quantity": 1}],
+                            "max_uses": 999, "reward_exp": true
+                        },
+                        {
+                            "wants": [{"item": "minecraft:cobblestone", "quantity": 1}],
+                            "gives": [{"item": "calca14:ancora_retorno", "quantity": 1}],
+                            "max_uses": 999, "reward_exp": true
+                        },
+                        {
+                            "wants": [{"item": "minecraft:stick", "quantity": 1}],
+                            "gives": [{"item": "calca14:amuleto_retorno", "quantity": 1}],
                             "max_uses": 999, "reward_exp": true
                         }
                     ]

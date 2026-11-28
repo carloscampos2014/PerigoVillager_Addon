@@ -4,7 +4,7 @@
     "description": {
       "identifier": "calca14:ancora_retorno",
       "menu_category": {
-        "category": "items"
+        "category": "construction"
       }
     },
     "components": {
@@ -15,7 +15,14 @@
         "explosion_resistance": 10.0
       },
       "minecraft:light_emission": 12,
-      "minecraft:map_color": "#00FFFF"
+      "minecraft:map_color": "#00FFFF",
+      "minecraft:geometry": "minecraft:geometry.full_block",
+      "minecraft:material_instances": {
+        "*": {
+          "texture": "diamond_block",
+          "render_method": "opaque"
+        }
+      }
     }
   }
 }

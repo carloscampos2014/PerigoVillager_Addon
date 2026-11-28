@@ -18,6 +18,11 @@
         "item": "minecraft:totem_of_undying"
       }
     },
+    "unlock": [
+      {
+        "item": "minecraft:gold_ingot"
+      }
+    ],
     "result": {
       "item": "calca14:totem_morte",
       "count": 1

@@ -18,6 +18,11 @@
         "item": "minecraft:coal"
       }
     },
+    "unlock": [
+      {
+        "item": "minecraft:stick"
+      }
+    ],
     "result": {
       "item": "calca14:amuleto_retorno",
       "count": 1

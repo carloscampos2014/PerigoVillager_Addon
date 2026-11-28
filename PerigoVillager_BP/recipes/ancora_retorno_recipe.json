@@ -18,6 +18,11 @@
         "item": "minecraft:torch"
       }
     },
+    "unlock": [
+      {
+        "item": "minecraft:cobblestone"
+      }
+    ],
     "result": {
       "item": "calca14:ancora_retorno",
       "count": 1
