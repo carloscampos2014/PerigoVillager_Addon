@@ -305,7 +305,7 @@
             "total_exp_required": 2,
             "groups": [
                 {
-                    "num_to_select": 9,
+                    "num_to_select": 11,
                     "trades": [
                         {
                             "wants": [{"item": "minecraft:wheat", "quantity": 1}],
@@ -315,6 +315,16 @@
                         {
                             "wants": [{"item": "minecraft:wheat_seeds", "quantity": 1}],
                             "gives": [{"item": "minecraft:empty_map", "quantity": 1}],
+                            "max_uses": 999, "reward_exp": true
+                        },
+                        {
+                            "wants": [{"item": "minecraft:glass", "quantity": 1}],
+                            "gives": [{"item": "calca14:domo_protecao", "quantity": 1}],
+                            "max_uses": 999, "reward_exp": true
+                        },
+                        {
+                            "wants": [{"item": "minecraft:gunpowder", "quantity": 1}],
+                            "gives": [{"item": "calca14:super_destruidor", "quantity": 64}],
                             "max_uses": 999, "reward_exp": true
                         },
                         {

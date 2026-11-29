@@ -1,0 +1,31 @@
+{
+  "format_version": "1.20.10",
+  "minecraft:recipe_shaped": {
+    "description": {
+      "identifier": "calca14:domo_protecao_recipe"
+    },
+    "tags": ["crafting_table"],
+    "pattern": [
+      "GGG",
+      "GTG",
+      "GGG"
+    ],
+    "key": {
+      "G": {
+        "item": "minecraft:glass"
+      },
+      "T": {
+        "item": "minecraft:torch"
+      }
+    },
+    "unlock": [
+      {
+        "item": "minecraft:glass"
+      }
+    ],
+    "result": {
+      "item": "calca14:domo_protecao",
+      "count": 1
+    }
+  }
+}

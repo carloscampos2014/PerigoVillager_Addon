@@ -228,6 +228,9 @@ world.afterEvents.itemCompleteUse.subscribe((event) => {
 // ==========================================
 // 4. VIGILÂNCIA DE PODERES, VOO CONTROLADO COM ÉLITRO E CONTADOR DO SUPERMAN
 // ==========================================
+// Mapa global: jogadorId → linha HUD do domo (atualizado pelo loop do domo)
+const hudDomoLinhas = new Map();
+
 system.runInterval(() => {
     const superJogadores = world.getPlayers({ tags: ["superman_ativo"] });
 
@@ -274,7 +277,7 @@ system.runInterval(() => {
             }
         } catch (e) { reportarErro("superman:elytra_fly", e); }
 
-        // Exibe contador de tempo restante no actionbar
+        // ── HUD unificado: Superman + Domo (evita conflito de setActionBar) ──
         const ticksRestantes = temResistencia.duration;
         const totalSegundos = Math.ceil(ticksRestantes / 20);
         const horas = Math.floor(totalSegundos / 3600);
@@ -285,7 +288,22 @@ system.runInterval(() => {
             : minutos > 0
                 ? `${minutos}m ${segundos}s`
                 : `${segundos}s`;
-        p.onScreenDisplay.setActionBar(`§e§lSuperman §r§7| §fPoderes: §a${tempoStr}`);
+
+        const linhaDomo = hudDomoLinhas.get(p.id);
+        const hudFinal = linhaDomo
+            ? `§b§l🛡 ${linhaDomo} §r§8| §e§lSuperman §r§7| §fPoderes: §a${tempoStr}`
+            : `§e§lSuperman §r§7| §fPoderes: §a${tempoStr}`;
+
+        p.onScreenDisplay.setActionBar(hudFinal);
+    }
+
+    // Para jogadores SEM superman ativo mas dentro de um domo, mostra só o HUD do domo
+    for (const p of world.getPlayers()) {
+        if (p.hasTag("superman_ativo")) continue; // já tratado acima
+        const linhaDomo = hudDomoLinhas.get(p.id);
+        if (linhaDomo) {
+            p.onScreenDisplay.setActionBar(`§b§l🛡 ${linhaDomo}`);
+        }
     }
 }, 10);
 
@@ -333,4 +351,277 @@ world.afterEvents.itemUse.subscribe((event) => {
     } catch (e) {
         reportarErro("amuleto_retorno", e);
     }
+});
+
+// ==========================================
+// 6. DOMO DA PROTEÇÃO (Raio 64 blocos)
+// ==========================================
+// Lista de posições de domos ativos registrados
+const domosProtecao = new Map(); // chave: "dim:x,y,z", valor: { dim, x, y, z }
+
+function getChaveDomo(dim, x, y, z) {
+    return `${dim}:${Math.floor(x)},${Math.floor(y)},${Math.floor(z)}`;
+}
+
+// Persiste a lista de domos no world dynamic property
+function salvarDomosPersistidos() {
+    try {
+        const lista = [];
+        for (const [, domo] of domosProtecao) {
+            lista.push(domo);
+        }
+        world.setDynamicProperty("domos_persistidos", JSON.stringify(lista));
+    } catch (e) {}
+}
+
+// Carrega domos persistidos ao iniciar o script (após reload de mundo)
+system.run(() => {
+    try {
+        const raw = world.getDynamicProperty("domos_persistidos");
+        if (raw) {
+            const lista = JSON.parse(raw);
+            for (const domo of lista) {
+                const chave = getChaveDomo(domo.dim, domo.x, domo.y, domo.z);
+                domosProtecao.set(chave, domo);
+            }
+        }
+    } catch (e) {}
+});
+
+world.afterEvents.playerPlaceBlock.subscribe((event) => {
+    const { block } = event;
+    if (block.typeId === "calca14:domo_protecao") {
+        const chave = getChaveDomo(block.dimension.id, block.location.x, block.location.y, block.location.z);
+        domosProtecao.set(chave, {
+            dim: block.dimension.id,
+            x: Math.floor(block.location.x),
+            y: Math.floor(block.location.y),
+            z: Math.floor(block.location.z)
+        });
+        salvarDomosPersistidos();
+        block.dimension.runCommandAsync(`playsound beacon.activate @a ${block.location.x} ${block.location.y} ${block.location.z} 1 1`);
+        block.dimension.spawnParticle("minecraft:totem_particle", { x: block.location.x + 0.5, y: block.location.y + 1, z: block.location.z + 0.5 });
+        for (const p of world.getPlayers()) {
+            p.sendMessage(`§b§l[Domo] §fDomo da Proteção ativado em (${Math.floor(block.location.x)}, ${Math.floor(block.location.y)}, ${Math.floor(block.location.z)})!`);
+        }
+    }
+});
+
+world.afterEvents.playerBreakBlock.subscribe((event) => {
+    const { block } = event;
+    if (block.typeId === "calca14:domo_protecao") {
+        const chave = getChaveDomo(block.dimension.id, block.location.x, block.location.y, block.location.z);
+        domosProtecao.delete(chave);
+        salvarDomosPersistidos();
+        block.dimension.runCommandAsync(`playsound beacon.deactivate @a ${block.location.x} ${block.location.y} ${block.location.z} 1 1`);
+    }
+});
+
+// Evento imediato de spawn: se qualquer entidade nascer dentro de 64 blocos de um domo, morre na mesma hora
+world.afterEvents.entitySpawn.subscribe((event) => {
+    const entity = event.entity;
+    if (!entity || !entity.isValid() || entity.typeId === "minecraft:player") return;
+
+    for (const [chave, domo] of domosProtecao) {
+        if (entity.dimension.id !== domo.dim) continue;
+        const dx = entity.location.x - (domo.x + 0.5);
+        const dy = entity.location.y - (domo.y + 0.5);
+        const dz = entity.location.z - (domo.z + 0.5);
+        const distSq = dx * dx + dy * dy + dz * dz;
+
+        if (distSq <= 64 * 64) {
+            // Verifica se é monstro
+            const typeFamily = entity.getComponent("minecraft:type_family");
+            const isMonster = (typeFamily && typeFamily.hasTypeFamily("monster")) || entity.matches({ families: ["monster"] });
+            if (isMonster) {
+                try {
+                    const mobPos = entity.location;
+                    entity.kill();
+                    entity.dimension.spawnParticle("minecraft:huge_explosion_emitter", mobPos);
+                    entity.dimension.spawnParticle("minecraft:electric_spark_particle", mobPos);
+                } catch (e) {}
+            }
+        }
+    }
+});
+
+// Loop de proteção do domo: a cada 2 ticks elimina continuamente TODOS os monstros dentro do raio de 64 blocos
+system.runInterval(() => {
+    for (const [chave, domo] of domosProtecao) {
+        try {
+            const dim = world.getDimension(domo.dim);
+            const centro = { x: domo.x + 0.5, y: domo.y + 0.5, z: domo.z + 0.5 };
+
+            // Confirma se o bloco ainda existe no local
+            const blocoAtual = dim.getBlock({ x: domo.x, y: domo.y, z: domo.z });
+            if (!blocoAtual || blocoAtual.typeId !== "calca14:domo_protecao") {
+                domosProtecao.delete(chave);
+                continue;
+            }
+
+            // Partícula periódica no topo do bloco do domo e aura azulada
+            if (system.currentTick % 20 === 0) {
+                dim.spawnParticle("minecraft:endrod", { x: centro.x, y: centro.y + 0.6, z: centro.z });
+            }
+
+            // Exibe o limite do domo azulado em pontos rotativos (anel de 64 blocos com faíscas azuis elétricas)
+            if (system.currentTick % 10 === 0) {
+                const raio = 64;
+                const baseAngulo = (system.currentTick * 0.05) % (Math.PI * 2);
+                for (let i = 0; i < 12; i++) {
+                    const angulo = baseAngulo + (i * Math.PI / 6);
+                    const px = centro.x + Math.cos(angulo) * raio;
+                    const pz = centro.z + Math.sin(angulo) * raio;
+                    dim.spawnParticle("minecraft:electric_spark_particle", { x: px, y: centro.y + 1, z: pz });
+                    dim.spawnParticle("minecraft:blue_flame_particle", { x: px, y: centro.y + 2, z: pz });
+                }
+            }
+
+            // ── Indicativo visual para o jogador dentro do domo ──────────────────
+            // Verifica quais jogadores estão dentro do raio e mostra HUD + partículas
+            const jogadoresDentro = dim.getEntities({
+                location: centro,
+                maxDistance: 64,
+                type: "minecraft:player"
+            });
+
+            // Coleta IDs dentro do domo para limpar depois quem saiu
+            const idsDentro = new Set();
+
+            for (const p of jogadoresDentro) {
+                if (!p.isValid()) continue;
+                idsDentro.add(p.id);
+
+                // Calcula distância do jogador ao centro do domo
+                const dx = p.location.x - centro.x;
+                const dy = p.location.y - centro.y;
+                const dz = p.location.z - centro.z;
+                const dist = Math.floor(Math.sqrt(dx * dx + dy * dy + dz * dz));
+                const distFronteira = 64 - dist;
+
+                // Atualiza o mapa de HUD (será exibido pelo loop unificado do Superman a cada 10 ticks)
+                hudDomoLinhas.set(p.id, `Domo Ativo §r§7| §fBorda: §a${distFronteira} blocos`);
+
+                // Partículas de aura azul ao redor do jogador a cada 1 segundo
+                if (system.currentTick % 20 === 0) {
+                    p.runCommandAsync("particle minecraft:blue_flame_particle ~ ~1 ~");
+                    p.runCommandAsync("particle minecraft:endrod ~ ~0.5 ~");
+                }
+            }
+
+            // Remove do mapa jogadores que saíram do raio do domo
+            for (const [playerId] of hudDomoLinhas) {
+                if (!idsDentro.has(playerId)) {
+                    hudDomoLinhas.delete(playerId);
+                }
+            }
+
+            // Procura e elimina todos os monstros em duas camadas:
+            // - Raio interno (64 blocos): eliminação imediata e silenciosa
+            // - Raio externo/buffer (70 blocos): elimina antes de chegarem à borda
+            //   protegendo Villagers, players e qualquer entidade amigável dentro do domo
+            const monstros = dim.getEntities({
+                location: centro,
+                maxDistance: 70,  // 6 blocos a mais de margem para eliminar antes de cruzar a fronteira
+                families: ["monster"]
+            });
+
+            for (const mob of monstros) {
+                try {
+                    if (!mob.isValid() || mob.typeId === "minecraft:player") continue;
+                    const mobPos = mob.location;
+                    mob.kill();
+
+                    // Efeito de desintegração sagrada apenas para mobs dentro dos 64 blocos
+                    const dxM = mobPos.x - centro.x;
+                    const dyM = mobPos.y - centro.y;
+                    const dzM = mobPos.z - centro.z;
+                    const distMob = Math.sqrt(dxM*dxM + dyM*dyM + dzM*dzM);
+                    if (distMob <= 64) {
+                        dim.spawnParticle("minecraft:huge_explosion_emitter", mobPos);
+                        dim.spawnParticle("minecraft:electric_spark_particle", mobPos);
+                        dim.runCommandAsync(`playsound random.orb @a ${mobPos.x} ${mobPos.y} ${mobPos.z} 1 1.5`);
+                    }
+                } catch (e) {
+                    reportarErro("domo:killMob", e);
+                }
+            }
+        } catch (e) {
+            reportarErro("domo:loop", e);
+        }
+    }
+}, 1);
+
+// ==========================================
+// 7. SUPER DESTRUIDOR (10 blocos ao redor, 20 blocos para baixo, destrói até Bedrock!)
+// ==========================================
+world.beforeEvents.itemUseOn.subscribe((event) => {
+    const { itemStack, block, player } = event;
+    if (!block || block.typeId !== "calca14:super_destruidor") return;
+    if (!itemStack || itemStack.typeId !== "minecraft:flint_and_steel") return;
+
+    // Cancela o fogo normal da pederneira e inicia a contagem de detonação
+    event.cancel = true;
+
+    const dim = block.dimension;
+    const centroX = Math.floor(block.location.x);
+    const centroY = Math.floor(block.location.y);
+    const centroZ = Math.floor(block.location.z);
+
+    system.run(() => {
+        try {
+            dim.runCommandAsync(`playsound random.fuse @a ${centroX} ${centroY} ${centroZ} 1 1`);
+            dim.spawnParticle("minecraft:huge_explosion_emitter", { x: centroX + 0.5, y: centroY + 0.5, z: centroZ + 0.5 });
+            if (player) {
+                player.sendMessage("§c§l[Super Destruidor] §eAcionado! Você tem §f5 SEGUNDOS §epara se afastar para longe!");
+            }
+        } catch (e) {}
+
+        // Beeps de contagem a cada segundo para o jogador saber o tempo exato
+        for (let seg = 1; seg <= 4; seg++) {
+            system.runTimeout(() => {
+                try {
+                    dim.runCommandAsync(`playsound note.pling @a ${centroX} ${centroY} ${centroZ} 1 ${1 + seg * 0.2}`);
+                    dim.spawnParticle("minecraft:lava_particle", { x: centroX + 0.5, y: centroY + 1.2, z: centroZ + 0.5 });
+                } catch (e) {}
+            }, seg * 20);
+        }
+
+        // Aguarda 5 segundos (100 ticks) para tempo confortável de fuga
+        system.runTimeout(() => {
+            try {
+                // Remove o próprio bloco destruidor primeiro
+                dim.runCommandAsync(`setblock ${centroX} ${centroY} ${centroZ} air`);
+
+                // Raio: 10 blocos para cada lado em X e Z, 20 blocos para baixo em Y
+                const raioHorizontal = 10;
+                const profundidadeAbaixo = 20;
+
+                const minX = centroX - raioHorizontal;
+                const maxX = centroX + raioHorizontal;
+                const minZ = centroZ - raioHorizontal;
+                const maxZ = centroZ + raioHorizontal;
+                const minY = Math.max(-64, centroY - profundidadeAbaixo);
+                const maxY = centroY + 2; // limpa também 2 blocos logo acima da base
+
+                // Utiliza fill de ar em fatias seguras para performance instantânea
+                for (let y = maxY; y >= minY; y -= 5) {
+                    const yEnd = Math.max(minY, y - 4);
+                    // O comando fill no Bedrock substitui tudo sem exceção, inclusive bedrock!
+                    dim.runCommandAsync(`fill ${minX} ${yEnd} ${minZ} ${maxX} ${y} ${maxZ} air replace`);
+                }
+
+                // Explosão colossal e efeitos sonoros estrondosos
+                dim.spawnParticle("minecraft:huge_explosion_emitter", { x: centroX + 0.5, y: centroY, z: centroZ + 0.5 });
+                dim.spawnParticle("minecraft:sonic_explosion", { x: centroX + 0.5, y: centroY, z: centroZ + 0.5 });
+                dim.runCommandAsync(`playsound random.explode @a ${centroX} ${centroY} ${centroZ} 1 0.6`);
+                dim.runCommandAsync(`playsound ambient.weather.thunder @a ${centroX} ${centroY} ${centroZ} 1 0.8`);
+                if (player) {
+                    player.sendMessage("§4§l[Super Destruidor] §cCratera aberta com sucesso! (10 blocos de raio x 20 de profundidade)");
+                }
+            } catch (e) {
+                reportarErro("super_destruidor:detonar", e);
+            }
+        }, 100);
+    });
 });

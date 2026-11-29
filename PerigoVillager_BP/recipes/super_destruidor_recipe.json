@@ -1,0 +1,31 @@
+{
+  "format_version": "1.20.10",
+  "minecraft:recipe_shaped": {
+    "description": {
+      "identifier": "calca14:super_destruidor_recipe"
+    },
+    "tags": ["crafting_table"],
+    "pattern": [
+      " C ",
+      "CGC",
+      " C "
+    ],
+    "key": {
+      "C": {
+        "item": "minecraft:cobblestone"
+      },
+      "G": {
+        "item": "minecraft:gunpowder"
+      }
+    },
+    "unlock": [
+      {
+        "item": "minecraft:gunpowder"
+      }
+    ],
+    "result": {
+      "item": "calca14:super_destruidor",
+      "count": 64
+    }
+  }
+}
