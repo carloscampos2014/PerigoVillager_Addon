@@ -8,7 +8,7 @@
         "enchanted": "bow_enchanted"
       },
       "textures": {
-        "default": "textures/items/fire_crossbow",
+        "default": "textures/items/crossbow_standby",
         "enchanted": "textures/misc/enchanted_item_glint"
       },
       "geometry": {

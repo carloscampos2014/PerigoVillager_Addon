@@ -1,7 +1,39 @@
-import { world, system, EquipmentSlot, GameMode } from "@minecraft/server";
+import { world, system, EquipmentSlot, GameMode, ItemStack } from "@minecraft/server";
+import { ActionFormData, ModalFormData } from "@minecraft/server-ui";
 
 // Controla erros já reportados para não spammar o chat
 const errosReportados = new Set();
+
+function nomeDimensao(id) {
+    if (id === "minecraft:overworld") return "Overworld";
+    if (id === "minecraft:nether") return "Nether";
+    if (id === "minecraft:the_end") return "The End";
+    return id;
+}
+
+function formatarDistanciaTexto(player, alvoPos, alvoDim) {
+    if (player.dimension.id !== alvoDim) return "em outra dimensão";
+    const dx = player.location.x - alvoPos.x;
+    const dy = player.location.y - alvoPos.y;
+    const dz = player.location.z - alvoPos.z;
+    return `a ${Math.floor(Math.sqrt(dx * dx + dy * dy + dz * dz))} blocos`;
+}
+
+function direcaoCardeal(dx, dz) {
+    let ang = Math.atan2(dx, -dz);
+    if (ang < 0) ang += Math.PI * 2;
+    const idx = Math.round(ang / (Math.PI / 4)) % 8;
+    return ["N", "NE", "L", "SE", "S", "SO", "O", "NO"][idx];
+}
+
+function temItemEquipado(player, itemId) {
+    const equipment = player.getComponent("minecraft:equippable");
+    if (!equipment) return false;
+    const mainhandItem = equipment.getEquipment(EquipmentSlot.Mainhand);
+    const offhandItem = equipment.getEquipment(EquipmentSlot.Offhand);
+    return (mainhandItem && mainhandItem.typeId === itemId) ||
+           (offhandItem && offhandItem.typeId === itemId);
+}
 
 function reportarErro(contexto, erro) {
     // Silencia erros esperados de chunk não carregado
@@ -60,6 +92,16 @@ function posicaoRaio(dimension, pos) {
     return { x: pos.x, y: pos.y + 2, z: pos.z };
 }
 
+// Efeito padrão quando um alvo é atingido pelo raio (usado pela flecha e pelo totem)
+function efeitoRaioAlvo(dimension, pos, posRaio) {
+    dimension.spawnEntity("minecraft:lightning_bolt", posRaio);
+    dimension.spawnParticle("minecraft:huge_explosion_emitter", pos);
+    dimension.spawnParticle("minecraft:electric_spark_particle", pos);
+    flashLuz(dimension, pos);
+    dimension.runCommandAsync(`playsound ambient.weather.thunder @a ${pos.x} ${pos.y} ${pos.z} 1 1`);
+    dimension.runCommandAsync(`playsound random.explode @a ${pos.x} ${pos.y} ${pos.z} 1 1`);
+}
+
 // ==========================================
 // 1. RASTRO E SUPER ATAQUE AUTOMÁTICO (Liberado na Água)
 // ==========================================
@@ -84,7 +126,7 @@ system.runInterval(() => {
     const dimensions = ["overworld", "nether", "the_end"];
     for (const dim of dimensions) {
         const arrows = world.getDimension(dim).getEntities({ type: "calca14:fire_arrow" });
-        
+
         for (const arrow of arrows) {
             try {
                 if (!arrow.isValid()) continue;
@@ -93,7 +135,7 @@ system.runInterval(() => {
                 const vel = arrow.getVelocity();
                 if (Math.abs(vel.x) < 0.05 && Math.abs(vel.y) < 0.05 && Math.abs(vel.z) < 0.05) {
                     try { arrow.remove(); } catch (e) {}
-                    continue;     
+                    continue;
                 }
 
                 const block = arrow.dimension.getBlock(arrow.location);
@@ -109,7 +151,7 @@ system.runInterval(() => {
 
                 const alvos = arrow.dimension.getEntities({
                     location: arrow.location,
-                    maxDistance: 30, 
+                    maxDistance: 30,
                     families: ["monster"]
                 });
 
@@ -120,14 +162,8 @@ system.runInterval(() => {
 
                         const pos = alvosMorte.location;
                         alvosMorte.kill();
-                        
-                        const posRaio = posicaoRaio(arrow.dimension, pos);
-                        arrow.dimension.spawnEntity("minecraft:lightning_bolt", posRaio);
-                        arrow.dimension.spawnParticle("minecraft:huge_explosion_emitter", pos);
-                        arrow.dimension.spawnParticle("minecraft:electric_spark_particle", pos);
-                        flashLuz(arrow.dimension, pos);
-                        arrow.runCommandAsync("playsound ambient.weather.thunder @a ~ ~ ~ 1 1");
-                        arrow.runCommandAsync("playsound random.explode @a ~ ~ ~ 1 1");
+
+                        efeitoRaioAlvo(arrow.dimension, pos, posicaoRaio(arrow.dimension, pos));
                     } catch (e) { reportarErro("fire_arrow:alvo", e); }
                 }
             } catch (e) { reportarErro("fire_arrow:arrow", e); }
@@ -141,15 +177,7 @@ system.runInterval(() => {
 system.runInterval(() => {
     for (const player of world.getPlayers()) {
         try {
-            const equipment = player.getComponent("minecraft:equippable");
-            if (!equipment) continue;
-
-            const mainhandItem = equipment.getEquipment(EquipmentSlot.Mainhand);
-            const offhandItem = equipment.getEquipment(EquipmentSlot.Offhand);
-            const temTotem = (mainhandItem && mainhandItem.typeId === "calca14:totem_morte") ||
-                             (offhandItem && offhandItem.typeId === "calca14:totem_morte");
-
-            if (!temTotem) continue;
+            if (!temItemEquipado(player, "calca14:totem_morte")) continue;
 
             if (player.location.y >= 320 || player.location.y <= -64) continue;
 
@@ -180,13 +208,7 @@ system.runInterval(() => {
                     const pos = alvo.location;
                     alvo.kill();
 
-                    const posRaio = posicaoRaio(player.dimension, pos);
-                    player.dimension.spawnEntity("minecraft:lightning_bolt", posRaio);
-                    player.dimension.spawnParticle("minecraft:huge_explosion_emitter", pos);
-                    player.dimension.spawnParticle("minecraft:electric_spark_particle", pos);
-                    flashLuz(player.dimension, pos);
-                    player.runCommandAsync("playsound ambient.weather.thunder @a ~ ~ ~ 1 1");
-                    player.runCommandAsync("playsound random.explode @a ~ ~ ~ 1 1");
+                    efeitoRaioAlvo(player.dimension, pos, posicaoRaio(player.dimension, pos));
                 } catch (e) { reportarErro("totem_morte:alvo", e); }
             }
         } catch (e) { reportarErro("totem_morte:player", e); }
@@ -203,24 +225,24 @@ world.afterEvents.itemCompleteUse.subscribe((event) => {
     if (player.typeId === "minecraft:player" && item.typeId === "calca14:pocao_superman") {
         player.addEffect("minecraft:regeneration", 216000, { amplifier: 255 });
         player.addEffect("minecraft:absorption", 216000, { amplifier: 255 });
-        player.addEffect("minecraft:resistance", 216000, { amplifier: 255 }); 
+        player.addEffect("minecraft:resistance", 216000, { amplifier: 255 });
         player.addEffect("minecraft:fire_resistance", 216000, { amplifier: 255 });
         player.addEffect("minecraft:water_breathing", 216000, { amplifier: 255 });
         player.addEffect("minecraft:strength", 216000, { amplifier: 255 });
         player.addEffect("minecraft:haste", 216000, { amplifier: 255 });
-        player.addEffect("minecraft:speed", 216000, { amplifier: 10 }); 
+        player.addEffect("minecraft:speed", 216000, { amplifier: 10 });
         player.addEffect("minecraft:jump_boost", 216000, { amplifier: 6 }); // Pulo ajustado para subir em casas com facilidade
         player.addEffect("minecraft:night_vision", 216000, { amplifier: 255 });
-        
+
         // Queda lenta em nível 1 para planar com segurança
         player.addEffect("minecraft:slow_falling", 216000, { amplifier: 1, showParticles: false });
         player.addEffect("minecraft:saturation", 216000, { amplifier: 255 });
 
         player.addTag("superman_ativo");
-        
+
         // Habilita voo se Education Edition estiver ativo
         player.runCommandAsync("ability @s mayfly true");
-        
+
         player.sendMessage("§e§lVocê ganhou os poderes do Superman! Ao planar com a Élitro (Elytra), você tem propulsão infinita e voa como um foguete!");
     }
 });
@@ -232,6 +254,7 @@ world.afterEvents.itemCompleteUse.subscribe((event) => {
 const hudDomoLinhas = new Map();
 
 system.runInterval(() => {
+    const hudSuperLinhas = new Map();
     const superJogadores = world.getPlayers({ tags: ["superman_ativo"] });
 
     for (const p of superJogadores) {
@@ -277,7 +300,7 @@ system.runInterval(() => {
             }
         } catch (e) { reportarErro("superman:elytra_fly", e); }
 
-        // ── HUD unificado: Superman + Domo (evita conflito de setActionBar) ──
+        // ── HUD unificado: Superman + Domo + Mapa dos Domos (evita conflito de setActionBar) ──
         const ticksRestantes = temResistencia.duration;
         const totalSegundos = Math.ceil(ticksRestantes / 20);
         const horas = Math.floor(totalSegundos / 3600);
@@ -289,69 +312,301 @@ system.runInterval(() => {
                 ? `${minutos}m ${segundos}s`
                 : `${segundos}s`;
 
-        const linhaDomo = hudDomoLinhas.get(p.id);
-        const hudFinal = linhaDomo
-            ? `§b§l🛡 ${linhaDomo} §r§8| §e§lSuperman §r§7| §fPoderes: §a${tempoStr}`
-            : `§e§lSuperman §r§7| §fPoderes: §a${tempoStr}`;
-
-        p.onScreenDisplay.setActionBar(hudFinal);
+        hudSuperLinhas.set(p.id, `§b§l🛡 Superman §r§7| §fPoderes: §a${tempoStr}`);
     }
 
-    // Para jogadores SEM superman ativo mas dentro de um domo, mostra só o HUD do domo
     for (const p of world.getPlayers()) {
-        if (p.hasTag("superman_ativo")) continue; // já tratado acima
+        if (!p.isValid()) continue;
+        const partes = [];
+
         const linhaDomo = hudDomoLinhas.get(p.id);
-        if (linhaDomo) {
-            p.onScreenDisplay.setActionBar(`§b§l🛡 ${linhaDomo}`);
+        if (linhaDomo) partes.push(`§b§l🛡 ${linhaDomo}`);
+
+        const linhaSuper = hudSuperLinhas.get(p.id);
+        if (linhaSuper) partes.push(linhaSuper);
+
+        if (temItemEquipado(p, "calca14:mapa_domos")) {
+            const px = Math.floor(p.location.x);
+            const py = Math.floor(p.location.y);
+            const pz = Math.floor(p.location.z);
+            let olhar = "";
+            try {
+                const view = p.getViewDirection();
+                olhar = ` §7(${direcaoCardeal(view.x, view.z)})`;
+            } catch (e) {}
+
+            const prox = encontrarDomoMaisProximo(p);
+            const infoDomo = prox
+                ? `§f${prox.dist}b §e${prox.dir} §7(${prox.domo.x}, ${prox.domo.y}, ${prox.domo.z})`
+                : (domosProtecao.size > 0 ? "§7outra dim." : "§7nenhum");
+
+            partes.push(`§eMapa §r§fXYZ: §a${px}, ${py}, ${pz}${olhar} §8| §bDomo: ${infoDomo}`);
+        }
+
+        if (partes.length > 0) {
+            p.onScreenDisplay.setActionBar(partes.join(" §r§8| "));
         }
     }
 }, 10);
 
 // ==========================================
-// 5. SISTEMA DE ÂNCORA E AMULETO DE RETORNO
+// 5. SISTEMA DE ÂNCORA E AMULETO DE RETORNO (Múltiplas Âncoras)
 // ==========================================
-// Salva a posição exata quando o jogador coloca o bloco Âncora de Retorno
+const PROP_ANCORAS_LISTA = "ancoras_retorno_lista";
+const PROP_ANCORA_LEGADA = "ancora_retorno_pos";
+
+function carregarAncorasJogador(player) {
+    let lista = [];
+    try {
+        const raw = player.getDynamicProperty(PROP_ANCORAS_LISTA);
+        if (raw) {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) lista = parsed;
+        }
+    } catch (e) {
+        reportarErro("ancora:carregar", e);
+    }
+
+    // Migração automática do formato antigo (âncora única)
+    try {
+        const legadoRaw = player.getDynamicProperty(PROP_ANCORA_LEGADA);
+        if (legadoRaw) {
+            const legado = JSON.parse(legadoRaw);
+            if (legado && typeof legado.x === "number" && legado.dim) {
+                const bx = Math.floor(legado.x);
+                const by = Math.floor(legado.y) - 1;
+                const bz = Math.floor(legado.z);
+                const jaExiste = lista.some(
+                    (a) => a.dim === legado.dim && a.bx === bx && a.by === by && a.bz === bz
+                );
+                if (!jaExiste) {
+                    lista.push({
+                        nome: proximoNomeAncora(lista),
+                        x: legado.x,
+                        y: legado.y,
+                        z: legado.z,
+                        bx,
+                        by,
+                        bz,
+                        dim: legado.dim
+                    });
+                    salvarAncorasJogador(player, lista);
+                }
+            }
+            player.setDynamicProperty(PROP_ANCORA_LEGADA, undefined);
+        }
+    } catch (e) {
+        reportarErro("ancora:migrar", e);
+    }
+
+    return lista;
+}
+
+function salvarAncorasJogador(player, ancoras) {
+    try {
+        player.setDynamicProperty(PROP_ANCORAS_LISTA, JSON.stringify(ancoras));
+    } catch (e) {
+        reportarErro("ancora:salvar", e);
+    }
+}
+
+function proximoNomeAncora(ancoras) {
+    const usados = new Set(ancoras.map((a) => a.nome));
+    let n = 1;
+    while (usados.has(`Âncora ${n}`)) n++;
+    return `Âncora ${n}`;
+}
+
+function teleportarParaAncora(player, ancora) {
+    try {
+        const targetDim = world.getDimension(ancora.dim);
+        player.runCommandAsync("playsound mob.endermen.portal @s ~ ~ ~ 1 1");
+        player.teleport(
+            { x: ancora.x, y: ancora.y, z: ancora.z },
+            { dimension: targetDim }
+        );
+        player.sendMessage(`§b§l[Âncora] §aTeleportado para "${ancora.nome}"!`);
+        targetDim.spawnParticle("minecraft:portal_reverse_particle", { x: ancora.x, y: ancora.y, z: ancora.z });
+    } catch (e) {
+        reportarErro("amuleto_retorno", e);
+    }
+}
+
+function abrirMenuRenomearAncora(player) {
+    const ancoras = carregarAncorasJogador(player);
+    if (ancoras.length === 0) return;
+
+    const opcoes = ancoras.map((a) => `${a.nome} (${nomeDimensao(a.dim)}: ${a.bx}, ${a.by}, ${a.bz})`);
+    const modal = new ModalFormData()
+        .title("Renomear Âncora")
+        .dropdown("Escolha a âncora:", opcoes, 0)
+        .textField("Novo nome:", "Ex: Casa, Mina, Portal...", "");
+
+    modal.show(player).then((res) => {
+        if (res.canceled) return;
+        const [idx, novoNomeRaw] = res.formValues;
+        const novoNome = String(novoNomeRaw || "").trim().slice(0, 32);
+        if (!novoNome) {
+            player.sendMessage("§c§l[Âncora] §fInforme um nome válido.");
+            return;
+        }
+        const atualizadas = carregarAncorasJogador(player);
+        if (!atualizadas[idx]) return;
+        const nomeAntigo = atualizadas[idx].nome;
+        atualizadas[idx].nome = novoNome;
+        salvarAncorasJogador(player, atualizadas);
+        player.sendMessage(`§b§l[Âncora] §f"${nomeAntigo}" renomeada para "${novoNome}".`);
+    }).catch((e) => reportarErro("ancora:renomear", e));
+}
+
+function abrirMenuRemoverAncora(player) {
+    const ancoras = carregarAncorasJogador(player);
+    if (ancoras.length === 0) return;
+
+    const form = new ActionFormData()
+        .title("Remover Âncora")
+        .body("Selecione uma âncora para remover da sua lista:");
+
+    for (const a of ancoras) {
+        form.button(`§c${a.nome}\n§8${nomeDimensao(a.dim)} (${a.bx}, ${a.by}, ${a.bz})`);
+    }
+
+    form.show(player).then((res) => {
+        if (res.canceled) return;
+        const atualizadas = carregarAncorasJogador(player);
+        const removida = atualizadas.splice(res.selection, 1)[0];
+        if (!removida) return;
+        salvarAncorasJogador(player, atualizadas);
+        player.sendMessage(`§e§l[Âncora] §f"${removida.nome}" removida da lista.`);
+    }).catch((e) => reportarErro("ancora:remover_menu", e));
+}
+
+function abrirMenuAncoras(player) {
+    const ancoras = carregarAncorasJogador(player);
+    if (ancoras.length === 0) return;
+
+    const form = new ActionFormData()
+        .title("Amuleto de Retorno")
+        .body("Escolha uma âncora para teleportar:\n§7(Dica: agache ao usar com 1 âncora para abrir este menu)");
+
+    for (const a of ancoras) {
+        const distTxt = formatarDistanciaTexto(player, { x: a.x, y: a.y, z: a.z }, a.dim);
+        form.button(`§b${a.nome}\n§8${nomeDimensao(a.dim)} (${a.bx}, ${a.by}, ${a.bz}) • ${distTxt}`, "textures/items/ender_eye");
+    }
+
+    form.button("§eRenomear âncora");
+    form.button("§cRemover âncora da lista");
+
+    form.show(player).then((res) => {
+        if (res.canceled) return;
+        const idx = res.selection;
+        const atuais = carregarAncorasJogador(player);
+        if (idx < atuais.length) {
+            teleportarParaAncora(player, atuais[idx]);
+        } else if (idx === atuais.length) {
+            abrirMenuRenomearAncora(player);
+        } else if (idx === atuais.length + 1) {
+            abrirMenuRemoverAncora(player);
+        }
+    }).catch((e) => reportarErro("ancora:menu", e));
+}
+
+// Salva a nova âncora na lista do jogador ao colocar o bloco
 world.afterEvents.playerPlaceBlock.subscribe((event) => {
     const { player, block } = event;
-    if (block.typeId === "calca14:ancora_retorno") {
-        const posData = JSON.stringify({
-            x: Math.floor(block.location.x) + 0.5,
-            y: Math.floor(block.location.y) + 1.0,
-            z: Math.floor(block.location.z) + 0.5,
-            dim: block.dimension.id
+    if (block.typeId !== "calca14:ancora_retorno") return;
+
+    const bx = Math.floor(block.location.x);
+    const by = Math.floor(block.location.y);
+    const bz = Math.floor(block.location.z);
+    const dim = block.dimension.id;
+
+    const ancoras = carregarAncorasJogador(player);
+    const existente = ancoras.find((a) => a.dim === dim && a.bx === bx && a.by === by && a.bz === bz);
+    if (!existente) {
+        const nome = proximoNomeAncora(ancoras);
+        ancoras.push({
+            nome,
+            x: bx + 0.5,
+            y: by + 1.0,
+            z: bz + 0.5,
+            bx,
+            by,
+            bz,
+            dim
         });
-        player.setDynamicProperty("ancora_retorno_pos", posData);
-        player.sendMessage(`§b§l[Âncora] §fPonto de retorno salvo em (${Math.floor(block.location.x)}, ${Math.floor(block.location.y)}, ${Math.floor(block.location.z)})!`);
-        player.runCommandAsync("playsound block.respawn_anchor.charge @s ~ ~ ~ 1 1.2");
+        salvarAncorasJogador(player, ancoras);
+        player.sendMessage(`§b§l[Âncora] §f"${nome}" salva em (${bx}, ${by}, ${bz})! (${ancoras.length} ativa(s))`);
+    } else {
+        player.sendMessage(`§b§l[Âncora] §f"${existente.nome}" confirmada em (${bx}, ${by}, ${bz})!`);
+    }
+    player.runCommandAsync("playsound block.respawn_anchor.charge @s ~ ~ ~ 1 1.2");
+});
+
+// Remove a âncora da lista dos jogadores online quando o bloco é quebrado
+world.afterEvents.playerBreakBlock.subscribe((event) => {
+    const { block, brokenBlockPermutation } = event;
+    const typeId = brokenBlockPermutation ? brokenBlockPermutation.type.id : block.typeId;
+    if (typeId !== "calca14:ancora_retorno") return;
+
+    const bx = Math.floor(block.location.x);
+    const by = Math.floor(block.location.y);
+    const bz = Math.floor(block.location.z);
+    const dim = block.dimension.id;
+
+    for (const p of world.getPlayers()) {
+        const ancoras = carregarAncorasJogador(p);
+        const removidas = ancoras.filter((a) => a.dim === dim && a.bx === bx && a.by === by && a.bz === bz);
+        if (removidas.length === 0) continue;
+
+        const restantes = ancoras.filter((a) => !(a.dim === dim && a.bx === bx && a.by === by && a.bz === bz));
+        salvarAncorasJogador(p, restantes);
+        for (const r of removidas) {
+            p.sendMessage(`§e§l[Âncora] §f"${r.nome}" em (${bx}, ${by}, ${bz}) foi removida.`);
+        }
     }
 });
 
-// Teleporta para a âncora quando o jogador usa o Amuleto de Retorno
+// Teleporta ou abre menu de seleção ao usar o Amuleto de Retorno
 world.afterEvents.itemUse.subscribe((event) => {
     const { source: player, itemStack } = event;
     if (player.typeId !== "minecraft:player") return;
     if (itemStack.typeId !== "calca14:amuleto_retorno") return;
 
-    const posStr = player.getDynamicProperty("ancora_retorno_pos");
-    if (!posStr) {
+    const ancoras = carregarAncorasJogador(player);
+    if (ancoras.length === 0) {
         player.sendMessage("§c§l[Âncora] §fVocê ainda não colocou nenhuma Âncora de Retorno no mundo!");
         return;
     }
 
-    try {
-        const destino = JSON.parse(posStr);
-        const targetDim = world.getDimension(destino.dim);
-        player.runCommandAsync("playsound mob.endermen.portal @s ~ ~ ~ 1 1");
-        player.teleport(
-            { x: destino.x, y: destino.y, z: destino.z },
-            { dimension: targetDim }
-        );
-        player.sendMessage("§b§l[Âncora] §aTeleportado de volta para sua Âncora!");
-        targetDim.spawnParticle("minecraft:portal_reverse_particle", { x: destino.x, y: destino.y, z: destino.z });
-    } catch (e) {
-        reportarErro("amuleto_retorno", e);
+    // Com 1 âncora e sem agachar, teleporta direto; com 2+ ou agachado, abre o menu
+    if (ancoras.length === 1 && !player.isSneaking) {
+        teleportarParaAncora(player, ancoras[0]);
+        return;
     }
+
+    abrirMenuAncoras(player);
 });
+
+// Recalcula o HUD de cada jogador considerando TODOS os domos registrados
+// (usa o domo mais próximo, para funcionar quando há domos vizinhos)
+function atualizarHudDomos() {
+    hudDomoLinhas.clear();
+    for (const p of world.getPlayers()) {
+        let menorDist = Infinity;
+        for (const [, domo] of domosProtecao) {
+            if (p.dimension.id !== domo.dim) continue;
+            const dx = p.location.x - (domo.x + 0.5);
+            const dy = p.location.y - (domo.y + 0.5);
+            const dz = p.location.z - (domo.z + 0.5);
+            const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+            if (dist <= 64 && dist < menorDist) menorDist = dist;
+        }
+        if (menorDist !== Infinity) {
+            hudDomoLinhas.set(p.id, `Domo Ativo §r§7| §fBorda: §a${Math.floor(64 - menorDist)} blocos`);
+        }
+    }
+}
 
 // ==========================================
 // 6. DOMO DA PROTEÇÃO (Raio 64 blocos)
@@ -371,7 +626,7 @@ function salvarDomosPersistidos() {
             lista.push(domo);
         }
         world.setDynamicProperty("domos_persistidos", JSON.stringify(lista));
-    } catch (e) {}
+    } catch (e) { reportarErro("salvar_domos", e); }
 }
 
 // Carrega domos persistidos ao iniciar o script (após reload de mundo)
@@ -385,7 +640,7 @@ system.run(() => {
                 domosProtecao.set(chave, domo);
             }
         }
-    } catch (e) {}
+    } catch (e) { reportarErro("carregar_domos", e); }
 });
 
 world.afterEvents.playerPlaceBlock.subscribe((event) => {
@@ -439,14 +694,16 @@ world.afterEvents.entitySpawn.subscribe((event) => {
                     entity.kill();
                     entity.dimension.spawnParticle("minecraft:huge_explosion_emitter", mobPos);
                     entity.dimension.spawnParticle("minecraft:electric_spark_particle", mobPos);
-                } catch (e) {}
+                } catch (e) { reportarErro("entity_spawn:domo", e); }
             }
         }
     }
 });
 
 // Loop de proteção do domo: a cada 2 ticks elimina continuamente TODOS os monstros dentro do raio de 64 blocos
+let contadorDomo = 0; // contador próprio: o loop do domo roda a cada 2 ticks
 system.runInterval(() => {
+    contadorDomo++;
     for (const [chave, domo] of domosProtecao) {
         try {
             const dim = world.getDimension(domo.dim);
@@ -454,18 +711,24 @@ system.runInterval(() => {
 
             // Confirma se o bloco ainda existe no local
             const blocoAtual = dim.getBlock({ x: domo.x, y: domo.y, z: domo.z });
-            if (!blocoAtual || blocoAtual.typeId !== "calca14:domo_protecao") {
+
+            // Chunk descarregado (jogador longe): não apaga o domo, só espera o chunk voltar
+            if (!blocoAtual) continue;
+
+            // Bloco realmente não existe mais no local
+            if (blocoAtual.typeId !== "calca14:domo_protecao") {
                 domosProtecao.delete(chave);
+                salvarDomosPersistidos();
                 continue;
             }
 
             // Partícula periódica no topo do bloco do domo e aura azulada
-            if (system.currentTick % 20 === 0) {
+            if (contadorDomo % 10 === 0) {
                 dim.spawnParticle("minecraft:endrod", { x: centro.x, y: centro.y + 0.6, z: centro.z });
             }
 
             // Exibe o limite do domo azulado em pontos rotativos (anel de 64 blocos com faíscas azuis elétricas)
-            if (system.currentTick % 10 === 0) {
+            if (contadorDomo % 5 === 0) {
                 const raio = 64;
                 const baseAngulo = (system.currentTick * 0.05) % (Math.PI * 2);
                 for (let i = 0; i < 12; i++) {
@@ -485,12 +748,9 @@ system.runInterval(() => {
                 type: "minecraft:player"
             });
 
-            // Coleta IDs dentro do domo para limpar depois quem saiu
-            const idsDentro = new Set();
 
             for (const p of jogadoresDentro) {
                 if (!p.isValid()) continue;
-                idsDentro.add(p.id);
 
                 // Calcula distância do jogador ao centro do domo
                 const dx = p.location.x - centro.x;
@@ -499,22 +759,14 @@ system.runInterval(() => {
                 const dist = Math.floor(Math.sqrt(dx * dx + dy * dy + dz * dz));
                 const distFronteira = 64 - dist;
 
-                // Atualiza o mapa de HUD (será exibido pelo loop unificado do Superman a cada 10 ticks)
-                hudDomoLinhas.set(p.id, `Domo Ativo §r§7| §fBorda: §a${distFronteira} blocos`);
 
                 // Partículas de aura azul ao redor do jogador a cada 1 segundo
-                if (system.currentTick % 20 === 0) {
+                if (contadorDomo % 10 === 0) {
                     p.runCommandAsync("particle minecraft:blue_flame_particle ~ ~1 ~");
                     p.runCommandAsync("particle minecraft:endrod ~ ~0.5 ~");
                 }
             }
 
-            // Remove do mapa jogadores que saíram do raio do domo
-            for (const [playerId] of hudDomoLinhas) {
-                if (!idsDentro.has(playerId)) {
-                    hudDomoLinhas.delete(playerId);
-                }
-            }
 
             // Procura e elimina todos os monstros em duas camadas:
             // - Raio interno (64 blocos): eliminação imediata e silenciosa
@@ -550,7 +802,60 @@ system.runInterval(() => {
             reportarErro("domo:loop", e);
         }
     }
-}, 1);
+    atualizarHudDomos();
+}, 2);
+
+// ==========================================
+// TABELA DE MINÉRIOS (quantidade base, sem Fortuna)
+// min/max = quantidade aleatória dropada por bloco
+// ==========================================
+const MINERIOS = {
+    "minecraft:coal_ore":              { item: "minecraft:coal",           min: 1, max: 1 },
+    "minecraft:deepslate_coal_ore":    { item: "minecraft:coal",           min: 1, max: 1 },
+    "minecraft:diamond_ore":           { item: "minecraft:diamond",        min: 1, max: 1 },
+    "minecraft:deepslate_diamond_ore": { item: "minecraft:diamond",        min: 1, max: 1 },
+    "minecraft:emerald_ore":           { item: "minecraft:emerald",        min: 1, max: 1 },
+    "minecraft:deepslate_emerald_ore": { item: "minecraft:emerald",        min: 1, max: 1 },
+    "minecraft:lapis_ore":             { item: "minecraft:lapis_lazuli",   min: 4, max: 9 },
+    "minecraft:deepslate_lapis_ore":   { item: "minecraft:lapis_lazuli",   min: 4, max: 9 },
+    "minecraft:redstone_ore":          { item: "minecraft:redstone",       min: 4, max: 5 },
+    "minecraft:deepslate_redstone_ore":{ item: "minecraft:redstone",       min: 4, max: 5 },
+    "minecraft:nether_quartz_ore":     { item: "minecraft:quartz",         min: 1, max: 1 },
+    "minecraft:nether_gold_ore":       { item: "minecraft:gold_nugget",    min: 2, max: 6 },
+    "minecraft:copper_ore":            { item: "minecraft:raw_copper",     min: 2, max: 5 },
+    "minecraft:deepslate_copper_ore":  { item: "minecraft:raw_copper",     min: 2, max: 5 },
+    "minecraft:gold_ore":              { item: "minecraft:raw_gold",       min: 1, max: 1 },
+    "minecraft:deepslate_gold_ore":    { item: "minecraft:raw_gold",       min: 1, max: 1 },
+    "minecraft:iron_ore":              { item: "minecraft:raw_iron",       min: 1, max: 1 },
+    "minecraft:deepslate_iron_ore":    { item: "minecraft:raw_iron",       min: 1, max: 1 },
+    "minecraft:ancient_debris":        { item: "minecraft:ancient_debris", min: 1, max: 1 }
+};
+
+// Varre a área ANTES de apagar e dropa os itens dos minérios
+function coletarMinerios(dim, minX, minY, minZ, maxX, maxY, maxZ) {
+    for (let x = minX; x <= maxX; x++) {
+        for (let y = minY; y <= maxY; y++) {
+            for (let z = minZ; z <= maxZ; z++) {
+                let bloco;
+                try { bloco = dim.getBlock({ x, y, z }); } catch (e) { continue; }
+                if (!bloco) continue;
+
+                const regra = MINERIOS[bloco.typeId];
+                if (!regra) continue;
+
+                // Quantidade base aleatória
+                let qtd = regra.min + Math.floor(Math.random() * (regra.max - regra.min + 1));
+                qtd = Math.min(64, qtd); // limite de uma stack
+
+                try {
+                    dim.spawnItem(new ItemStack(regra.item, qtd), { x: x + 0.5, y: y + 0.5, z: z + 0.5 });
+                } catch (e) {
+                    reportarErro("super_destruidor:minerio", e);
+                }
+            }
+        }
+    }
+}
 
 // ==========================================
 // 7. SUPER DESTRUIDOR (10 blocos ao redor, 20 blocos para baixo, destrói até Bedrock!)
@@ -575,7 +880,7 @@ world.beforeEvents.itemUseOn.subscribe((event) => {
             if (player) {
                 player.sendMessage("§c§l[Super Destruidor] §eAcionado! Você tem §f5 SEGUNDOS §epara se afastar para longe!");
             }
-        } catch (e) {}
+        } catch (e) { reportarErro("super_destruidor:inicio", e); }
 
         // Beeps de contagem a cada segundo para o jogador saber o tempo exato
         for (let seg = 1; seg <= 4; seg++) {
@@ -583,7 +888,7 @@ world.beforeEvents.itemUseOn.subscribe((event) => {
                 try {
                     dim.runCommandAsync(`playsound note.pling @a ${centroX} ${centroY} ${centroZ} 1 ${1 + seg * 0.2}`);
                     dim.spawnParticle("minecraft:lava_particle", { x: centroX + 0.5, y: centroY + 1.2, z: centroZ + 0.5 });
-                } catch (e) {}
+                } catch (e) { reportarErro("super_destruidor:beep", e); }
             }, seg * 20);
         }
 
@@ -603,6 +908,9 @@ world.beforeEvents.itemUseOn.subscribe((event) => {
                 const maxZ = centroZ + raioHorizontal;
                 const minY = Math.max(-64, centroY - profundidadeAbaixo);
                 const maxY = centroY + 2; // limpa também 2 blocos logo acima da base
+
+                // Coleta os minérios da área antes de apagar tudo
+                coletarMinerios(dim, minX, minY, minZ, maxX, maxY, maxZ);
 
                 // Utiliza fill de ar em fatias seguras para performance instantânea
                 for (let y = maxY; y >= minY; y -= 5) {
@@ -625,3 +933,184 @@ world.beforeEvents.itemUseOn.subscribe((event) => {
         }, 100);
     });
 });
+
+// ==========================================
+// 8. LIVRO GUIA E MAPA DE DOMOS
+// ==========================================
+const LIVRO_GUIA_LINHAS = [
+    "§b§l=== Livro Guia: Perigo Villager ===",
+    "§e§lDomo da Proteção: §fColoque o bloco (receita: vidro ao redor de uma tocha). Ele elimina todo monstro num raio de 64 blocos. Dentro dele aparece a distância até a borda.",
+    "§e§lPoção do Superman: §fDá força, velocidade, resistência e outros efeitos por 3 horas. Com a élitra, você voa com impulso na direção que olha.",
+    "§e§lÂncora de Retorno: §fColoque quantas quiser para salvar pontos de retorno. Use o Amuleto para voltar (com 2+ âncoras abre o menu de escolha; agache para renomear ou remover).",
+    "§e§lArco e Besta de Fogo: §fA flecha de fogo destrói o monstro que atingir com um raio.",
+    "§e§lTotem da Morte: §fSegure na mão principal ou na outra mão para atingir monstros num raio de 15 blocos.",
+    "§e§lSuper Destruidor: §fAcione com isqueiro. Você tem 5 segundos para fugir antes da explosão, que abre uma cratera de 10 blocos de raio e 20 de profundidade.",
+    "§e§lMapa dos Domos: §fSegure na mão para ver suas coordenadas e o domo mais próximo ao vivo. Use para abrir o mapa 2D com zoom e todas as coordenadas."
+];
+
+const ESCALAS_MAPA = [25, 50, 100, 250];
+
+function encontrarDomoMaisProximo(player) {
+    let melhor = null;
+    for (const [, domo] of domosProtecao) {
+        if (domo.dim !== player.dimension.id) continue;
+        const dx = domo.x + 0.5 - player.location.x;
+        const dy = domo.y + 0.5 - player.location.y;
+        const dz = domo.z + 0.5 - player.location.z;
+        const dist = Math.floor(Math.sqrt(dx * dx + dy * dy + dz * dz));
+        if (!melhor || dist < melhor.dist) {
+            melhor = { domo, dist, dir: direcaoCardeal(dx, dz) };
+        }
+    }
+    return melhor;
+}
+
+function construirGradeMapa(player, escala) {
+    const raioCelulas = 4; // Grade 9x9 centrada no jogador
+    const tamanho = raioCelulas * 2 + 1;
+    const grade = Array.from({ length: tamanho }, () => Array(tamanho).fill("empty"));
+    grade[raioCelulas][raioCelulas] = "player";
+
+    for (const [, domo] of domosProtecao) {
+        if (domo.dim !== player.dimension.id) continue;
+        const dx = domo.x + 0.5 - player.location.x;
+        const dz = domo.z + 0.5 - player.location.z;
+        const gx = Math.round(dx / escala);
+        const gz = Math.round(dz / escala);
+
+        if (Math.abs(gx) <= raioCelulas && Math.abs(gz) <= raioCelulas) {
+            const col = gx + raioCelulas;
+            const row = gz + raioCelulas;
+            grade[row][col] = (gx === 0 && gz === 0) ? "player_dome" : "dome";
+        } else {
+            const cx = Math.max(-raioCelulas, Math.min(raioCelulas, gx)) + raioCelulas;
+            const cz = Math.max(-raioCelulas, Math.min(raioCelulas, gz)) + raioCelulas;
+            if (grade[cz][cx] === "empty") grade[cz][cx] = "edge";
+        }
+    }
+
+    const cores = {
+        empty: "§8■",
+        player: "§a■",
+        dome: "§b■",
+        player_dome: "§e■",
+        edge: "§6■"
+    };
+
+    return grade.map((linha) => linha.map((c) => cores[c]).join("")).join("\n");
+}
+
+function formatarInfoDomo(player, domo, indice) {
+    const dimNome = nomeDimensao(domo.dim);
+    if (player.dimension.id !== domo.dim) {
+        return `§b[${indice}] §f${dimNome} §a(${domo.x}, ${domo.y}, ${domo.z}) §7• outra dim.`;
+    }
+    const dx = domo.x + 0.5 - player.location.x;
+    const dy = domo.y + 0.5 - player.location.y;
+    const dz = domo.z + 0.5 - player.location.z;
+    const dist = Math.floor(Math.sqrt(dx * dx + dy * dy + dz * dz));
+    const dir = direcaoCardeal(dx, dz);
+    return `§b[${indice}] §f${dimNome} §a(${domo.x}, ${domo.y}, ${domo.z}) §7• ${dist}b (${dir})`;
+}
+
+function enviarListaDomosChat(player) {
+    const px = Math.floor(player.location.x);
+    const py = Math.floor(player.location.y);
+    const pz = Math.floor(player.location.z);
+    player.sendMessage(`§b§l[Mapa dos Domos] §fSua posição: §a(${px}, ${py}, ${pz}) §7[${nomeDimensao(player.dimension.id)}]`);
+    if (domosProtecao.size === 0) {
+        player.sendMessage("§7Nenhum domo registrado no mundo.");
+        return;
+    }
+    let i = 1;
+    for (const [, domo] of domosProtecao) {
+        player.sendMessage(formatarInfoDomo(player, domo, i));
+        i++;
+    }
+}
+
+function abrirMapaDomos(player, escala = 50) {
+    const px = Math.floor(player.location.x);
+    const py = Math.floor(player.location.y);
+    const pz = Math.floor(player.location.z);
+    let olhar = "";
+    try {
+        const view = player.getViewDirection();
+        olhar = ` | Olhando: §f${direcaoCardeal(view.x, view.z)}`;
+    } catch (e) {}
+
+    const linhas = [
+        `§fVocê: §aX: ${px}, Y: ${py}, Z: ${pz} §7(${nomeDimensao(player.dimension.id)}${olhar}§7)`,
+        `§7Escala: §f1 ■ = ${escala} blocos  §7|  Norte (N) ↑`,
+        "",
+        construirGradeMapa(player, escala),
+        "§7S ↓  |  ← O / L →",
+        "§a■ §7Você   §b■ §7Domo   §6■ §7Fora da borda   §e■ §7No domo",
+        ""
+    ];
+
+    if (domosProtecao.size === 0) {
+        linhas.push("§7Nenhum domo registrado no mundo.");
+    } else {
+        linhas.push(`§b§lDomos (${domosProtecao.size}):`);
+        let i = 1;
+        for (const [, domo] of domosProtecao) {
+            linhas.push(formatarInfoDomo(player, domo, i));
+            i++;
+        }
+    }
+
+    const form = new ActionFormData()
+        .title("Mapa dos Domos")
+        .body(linhas.join("\n"));
+
+    for (const esc of ESCALAS_MAPA) {
+        const prefixo = esc === escala ? "§a▸ " : "";
+        form.button(`${prefixo}Escala: ${esc} blocos/■`);
+    }
+    form.button("§eEnviar coordenadas no chat");
+    form.button("§7Fechar");
+
+    form.show(player).then((res) => {
+        if (res.canceled) return;
+        if (res.selection < ESCALAS_MAPA.length) {
+            abrirMapaDomos(player, ESCALAS_MAPA[res.selection]);
+        } else if (res.selection === ESCALAS_MAPA.length) {
+            enviarListaDomosChat(player);
+        }
+    }).catch((e) => reportarErro("mapa_domos:ui", e));
+}
+
+// Entrega o livro e o mapa só uma vez por jogador (no primeiro login)
+world.afterEvents.playerSpawn.subscribe((event) => {
+    if (!event.initialSpawn) return;
+    const player = event.player;
+    if (player.getDynamicProperty("recebeu_guia_v1")) return;
+    try {
+        const inv = player.getComponent("minecraft:inventory").container;
+        for (const tipo of ["calca14:livro_guia", "calca14:mapa_domos"]) {
+            const sobra = inv.addItem(new ItemStack(tipo, 1));
+            if (sobra) player.dimension.spawnItem(sobra, player.location);
+        }
+        player.setDynamicProperty("recebeu_guia_v1", true);
+        player.sendMessage("§b§l[Perigo Villager] §fVocê recebeu o Livro Guia e o Mapa dos Domos! Use-os com o botão direito.");
+    } catch (e) {
+        reportarErro("entregar_guia", e);
+    }
+});
+
+// Uso do livro guia e do mapa dos domos
+world.afterEvents.itemUse.subscribe((event) => {
+    const { source: player, itemStack } = event;
+    if (player.typeId !== "minecraft:player") return;
+
+    if (itemStack.typeId === "calca14:livro_guia") {
+        for (const linha of LIVRO_GUIA_LINHAS) player.sendMessage(linha);
+        return;
+    }
+
+    if (itemStack.typeId === "calca14:mapa_domos") {
+        abrirMapaDomos(player, 50);
+    }
+});
+

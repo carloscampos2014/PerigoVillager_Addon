@@ -19,6 +19,12 @@
     },
     "amuleto_retorno": {
       "textures": "textures/items/ender_eye"
+    },
+    "calca14_livro_guia": {
+      "textures": "textures/items/book_normal"
+    },
+    "calca14_mapa_domos": {
+      "textures": "textures/items/map_filled"
     }
   }
 }
