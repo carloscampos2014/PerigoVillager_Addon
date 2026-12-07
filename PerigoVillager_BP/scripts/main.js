@@ -295,8 +295,15 @@ world.afterEvents.itemCompleteUse.subscribe((event) => {
 // LIMITAÇÃO DO RAIO-X (Bedrock): a API @minecraft/server NÃO tem como deixar
 // blocos transparentes na tela — não existe efeito de "ver através" de verdade.
 // O raio-x aqui é um RADAR: o script lê os blocos ao redor com getBlock e marca
-// o que encontrou com partículas visíveis através da parede, além de mostrar o
-// resumo no HUD. Minérios = amarelo, mobs = vermelho, estruturas = verde.
+// só os alvos MAIS PRÓXIMOS com partículas, além de mostrar no HUD o nome, a
+// distância, a direção cardeal e as coordenadas XYZ exatas de cada um.
+// Minérios = amarelo, mobs = vermelho, estruturas = verde.
+// LIMITAÇÃO DA BOLA DE FOGO: "fireball" (a do ghast) NÃO é summonable no Bedrock
+// (is_summonable = false no arquivo de definição da entidade) — tentar
+// spawná-la dá o erro "Invalid value passed to argument [0]". Por isso a
+// Visão de Calor usa "minecraft:small_fireball" (que É summonable) e, se
+// ele falhar, cai para um raycast de fogo (partículas + dano na linha do
+// olhar). O erro antigo foi silenciado: nunca mais spamma o chat.
 const MINERIOS_RAIO_X = new Set([
     "minecraft:diamond_ore", "minecraft:deepslate_diamond_ore",
     "minecraft:gold_ore", "minecraft:deepslate_gold_ore",
@@ -308,6 +315,17 @@ const MINERIOS_RAIO_X = new Set([
     "minecraft:copper_ore", "minecraft:deepslate_copper_ore",
     "minecraft:ancient_debris"
 ]);
+const NOME_MINERIO = {
+    "minecraft:diamond_ore": "Diamante", "minecraft:deepslate_diamond_ore": "Diamante",
+    "minecraft:gold_ore": "Ouro", "minecraft:deepslate_gold_ore": "Ouro",
+    "minecraft:iron_ore": "Ferro", "minecraft:deepslate_iron_ore": "Ferro",
+    "minecraft:emerald_ore": "Esmeralda", "minecraft:deepslate_emerald_ore": "Esmeralda",
+    "minecraft:coal_ore": "Carvão", "minecraft:deepslate_coal_ore": "Carvão",
+    "minecraft:redstone_ore": "Redstone", "minecraft:deepslate_redstone_ore": "Redstone",
+    "minecraft:lapis_ore": "Lápis", "minecraft:deepslate_lapis_ore": "Lápis",
+    "minecraft:copper_ore": "Cobre", "minecraft:deepslate_copper_ore": "Cobre",
+    "minecraft:ancient_debris": "Netherita"
+};
 // Estruturas não têm uma lista pronta na API: detectamos por blocos
 // característicos delas (spawner, baú, pedra musgosa).
 const ESTRUTURAS_RAIO_X = new Set([
@@ -318,126 +336,198 @@ const ESTRUTURAS_RAIO_X = new Set([
 // jogadorId -> resumo da última varredura, exibido no HUD do Superman.
 const raioXResumo = new Map();
 
-// Varredura do raio-x: minérios num raio de 20 blocos, mobs num raio de 30 e
-// blocos indicadores de estrutura num raio de 20. Limites por varredura para
-// não gerar lag: no máximo 20 minérios, 10 mobs e 5 estruturas.
+function nomeAmigavelEntidade(typeId) {
+    const curto = String(typeId || "").replace("minecraft:", "").replace(/_/g, " ");
+    return curto.charAt(0).toUpperCase() + curto.slice(1);
+}
+
+function dist3D(a, b) {
+    const dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+    return Math.sqrt(dx * dx + dy * dy + dz * dz);
+}
+
+// Varredura do raio-x: só os MAIS PRÓXIMOS, ordenados por distância —
+// no máximo 3 minérios, 3 mobs e 1 estrutura por varredura. Só esses
+// alvos ganham partículas, para dar para entender o que está onde.
+// O HUD mostra, para o alvo mais próximo de cada tipo, nome, distância,
+// direção cardeal e coordenadas XYZ exatas.
 function varreduraRaioX(player) {
     try {
         const dim = player.dimension;
         const cx = Math.floor(player.location.x);
         const cy = Math.floor(player.location.y);
         const cz = Math.floor(player.location.z);
-        let nMinerios = 0, nEstruturas = 0;
+        const origem = player.location;
+        const minerios = [];
+        const estruturas = [];
         const R = 20, ALT = 10;
-        for (let dx = -R; dx <= R && (nMinerios < 20 || nEstruturas < 5); dx++) {
-            for (let dz = -R; dz <= R && (nMinerios < 20 || nEstruturas < 5); dz++) {
-                // Só varre perto do nível do jogador (evita 69 mil getBlock por varredura).
+        for (let dx = -R; dx <= R; dx++) {
+            for (let dz = -R; dz <= R; dz++) {
                 for (let dy = -ALT; dy <= ALT; dy++) {
-                    if (nMinerios >= 20 && nEstruturas >= 5) break;
                     let bloco;
                     try {
                         bloco = dim.getBlock({ x: cx + dx, y: cy + dy, z: cz + dz });
                     } catch (e) { continue; }
                     if (!bloco) continue;
                     const pos = { x: cx + dx + 0.5, y: cy + dy + 0.5, z: cz + dz + 0.5 };
-                    if (nMinerios < 20 && MINERIOS_RAIO_X.has(bloco.typeId)) {
-                        nMinerios++;
-                        try { dim.spawnParticle("minecraft:electric_spark_particle", pos); } catch (e) {}
-                    } else if (nEstruturas < 5 && ESTRUTURAS_RAIO_X.has(bloco.typeId)) {
-                        nEstruturas++;
-                        try { dim.spawnParticle("minecraft:totem_particle", pos); } catch (e) {}
+                    if (MINERIOS_RAIO_X.has(bloco.typeId)) {
+                        minerios.push({ nome: NOME_MINERIO[bloco.typeId] || bloco.typeId, dist: dist3D(origem, pos), pos });
+                    } else if (ESTRUTURAS_RAIO_X.has(bloco.typeId)) {
+                        estruturas.push({ nome: "Estrutura", dist: dist3D(origem, pos), pos });
                     }
                 }
             }
         }
+        minerios.sort((a, b) => a.dist - b.dist);
+        estruturas.sort((a, b) => a.dist - b.dist);
+        const topMinerios = minerios.slice(0, 3);
+        const topEstruturas = estruturas.slice(0, 1);
+        for (const m of topMinerios) {
+            try { dim.spawnParticle("minecraft:electric_spark_particle", m.pos); } catch (e) {}
+        }
+        for (const s of topEstruturas) {
+            try { dim.spawnParticle("minecraft:totem_particle", s.pos); } catch (e) {}
+        }
         // Mobs: usa getEntities como o Totem da Morte já faz.
-        let nMobs = 0;
+        const mobs = [];
         try {
-            const mobs = dim.getEntities({ location: player.location, maxDistance: 30, families: ["monster"] });
-            for (const mob of mobs) {
-                if (nMobs >= 10) break;
-                if (mob.typeId === "minecraft:player") continue;
-                nMobs++;
-                try { dim.spawnParticle("minecraft:basic_flame_particle", { x: mob.location.x, y: mob.location.y + 1, z: mob.location.z }); } catch (e) {}
+            const encontrados = dim.getEntities({ location: player.location, maxDistance: 30, families: ["monster"] });
+            for (const mob of encontrados) {
+                if (!mob.isValid() || mob.typeId === "minecraft:player") continue;
+                mobs.push({ nome: nomeAmigavelEntidade(mob.typeId), dist: dist3D(origem, mob.location), pos: { x: mob.location.x, y: mob.location.y + 1, z: mob.location.z } });
             }
         } catch (e) { reportarErro("raio_x:mobs", e); }
-        raioXResumo.set(player.id, `§eRaio-X: §f${nMinerios} min. §c${nMobs} mobs §a${nEstruturas} estr.`);
+        mobs.sort((a, b) => a.dist - b.dist);
+        const topMobs = mobs.slice(0, 3);
+        for (const m of topMobs) {
+            try { dim.spawnParticle("minecraft:basic_flame_particle", m.pos); } catch (e) {}
+        }
+        // HUD com a posição EXATA do alvo mais próximo de cada tipo.
+        const partes = [];
+        const fmt = (alvo) => {
+            const d = Math.floor(alvo.dist);
+            const dir = direcaoCardeal(alvo.pos.x - origem.x, alvo.pos.z - origem.z);
+            const x = Math.floor(alvo.pos.x), y = Math.floor(alvo.pos.y), z = Math.floor(alvo.pos.z);
+            return `${alvo.nome} ${d}b ${dir} (${x}, ${y}, ${z})`;
+        };
+        if (topMinerios.length > 0) partes.push(`§e${fmt(topMinerios[0])}`);
+        if (topMobs.length > 0) partes.push(`§c${fmt(topMobs[0])}`);
+        if (topEstruturas.length > 0) partes.push(`§a${fmt(topEstruturas[0])}`);
+        if (partes.length === 0) {
+            raioXResumo.set(player.id, "§eRaio-X: §fnada perto");
+        } else {
+            raioXResumo.set(player.id, `§eRaio-X: §f${partes.join(" §8| ")}`);
+        }
     } catch (e) { reportarErro("raio_x:varredura", e); }
 }
 
-// Cooldowns dos ataques (jogadorId -> tick do último uso).
+// Cooldown da Visão de Calor automática (jogadorId -> tick do último disparo).
 const cooldownCalor = new Map();
-const cooldownGelo = new Map();
-// IDs das bolas de neve lançadas pelo Sopro Congelante, para aplicar lentidão
-// ao acertar. Abordagem: rastrear o projétil spawnado (ver projectileHitEntity
-// abaixo). Se o projétil não puder ser identificado, o fallback é a lentidão
-// aplicada ao primeiro mob na linha de visão no itemUse (não usado: o rastreio
-// por ID é o caminho principal e o evento do projétil já existe no addon).
-const bolasNeveSuperman = new Set();
 
-// Lança um projétil (fireball ou snowball) na direção do olhar do jogador.
-function lancarProjetilSuperman(player, tipoProjetil) {
+// Raycast de fogo (fallback): partículas de fogo ao longo da direção do
+// olhar até 20 blocos, dano + fogo nos mobs na linha, explosão no impacto.
+function ataqueCalorRaycast(player) {
+    try {
+        const dim = player.dimension;
+        const view = player.getViewDirection();
+        const olho = { x: player.location.x, y: player.location.y + 1.6, z: player.location.z };
+        for (let d = 1; d <= 20; d++) {
+            const p = { x: olho.x + view.x * d, y: olho.y + view.y * d, z: olho.z + view.z * d };
+            try { dim.spawnParticle("minecraft:basic_flame_particle", p); } catch (e) {}
+            try {
+                const bloco = dim.getBlock({ x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) });
+                if (bloco && bloco.typeId !== "minecraft:air" && bloco.typeId !== "minecraft:water" && bloco.typeId !== "minecraft:flowing_water") {
+                    try { dim.spawnParticle("minecraft:huge_explosion_emitter", p); } catch (e) {}
+                    break;
+                }
+            } catch (e) {}
+            try {
+                const alvos = dim.getEntities({ location: p, maxDistance: 2, families: ["monster"] });
+                for (const alvo of alvos) {
+                    if (alvo.typeId === "minecraft:player") continue;
+                    try { alvo.setOnFire(5); } catch (e) {}
+                    try { alvo.applyDamage(6, { cause: "fire" }); } catch (e) {}
+                }
+                if (alvos.length > 0) break;
+            } catch (e) {}
+        }
+    } catch (e) { reportarErro("superman:calor_raycast", e); }
+}
+
+// Visão de Calor: dispara small_fireball (NÃO a fireball do ghast, que não
+// é summonable). Se o spawn falhar, usa o raycast — sem spammar erro no chat.
+function lancarCalorSuperman(player) {
     try {
         const view = player.getViewDirection();
         const olho = { x: player.location.x, y: player.location.y + 1.6, z: player.location.z };
         const origem = { x: olho.x + view.x, y: olho.y + view.y, z: olho.z + view.z };
-        const projetil = player.dimension.spawnEntity(tipoProjetil, origem);
+        const projetil = player.dimension.spawnEntity("minecraft:small_fireball", origem);
         try { projetil.applyImpulse({ x: view.x * 2.5, y: view.y * 2.5, z: view.z * 2.5 }); } catch (e) {}
-        return projetil;
-    } catch (e) { reportarErro("superman:lancar_projetil", e); return null; }
+        try { player.runCommandAsync("playsound item.firecharge.use @s ~ ~ ~ 1 1"); } catch (e) {}
+        return true;
+    } catch (e) {
+        // Falha silenciosa do spawn -> raycast. O erro antigo ("fireball is
+        // not summonable") NÃO vai mais para o chat.
+        ataqueCalorRaycast(player);
+        return false;
+    }
 }
 
-// Uso dos itens de ataque: Visão de Calor (bola de fogo) e Sopro Congelante
-// (bola de neve). Só funcionam com a tag superman_ativo.
-world.afterEvents.itemUse.subscribe((event) => {
-    const player = event.source;
-    if (!player || player.typeId !== "minecraft:player") return;
-    if (!player.hasTag("superman_ativo")) return;
+// Visão de Calor AUTOMÁTICA: dispara sozinha assim que o jogador SEGURAR o
+// item (não precisa clicar/usar). 1 disparo por segundo, só com poderes ativos.
+// Chamada pelo loop de vigilância (roda a cada 10 ticks).
+function calorAutomatico(player) {
     const tick = system.currentTick;
-    try {
-        if (event.itemStack.typeId === ITEM_CALOR) {
-            const ultimo = cooldownCalor.get(player.id) ?? -100;
-            if (tick - ultimo < 20) return; // cooldown: 20 ticks = 1s
-            cooldownCalor.set(player.id, tick);
-            lancarProjetilSuperman(player, "minecraft:fireball");
-            try { player.runCommandAsync("playsound item.firecharge.use @s ~ ~ ~ 1 1"); } catch (e) {}
-            try { player.runCommandAsync("particle minecraft:basic_flame_particle ~ ~1.6 ~"); } catch (e) {}
-        } else if (event.itemStack.typeId === ITEM_GELO) {
-            const ultimo = cooldownGelo.get(player.id) ?? -100;
-            if (tick - ultimo < 10) return; // cooldown: 10 ticks = 0,5s
-            cooldownGelo.set(player.id, tick);
-            const bola = lancarProjetilSuperman(player, "minecraft:snowball");
-            if (bola) bolasNeveSuperman.add(bola.id);
-            try { player.runCommandAsync("playsound block.snow.break @s ~ ~ ~ 1 1"); } catch (e) {}
-            try { player.runCommandAsync("particle minecraft:snowflake_particle ~ ~1.6 ~"); } catch (e) {}
-        }
-    } catch (e) { reportarErro("superman:itemUse_poderes", e); }
-});
+    const ultimo = cooldownCalor.get(player.id) ?? -100;
+    if (tick - ultimo < 20) return; // 20 ticks = 1s
+    cooldownCalor.set(player.id, tick);
+    lancarCalorSuperman(player);
+}
 
-// Quando a bola de neve do Sopro Congelante acerta uma entidade: lentidão
-// por 100 ticks + dano moderado. Só vale para as bolas rastreadas em
-// bolasNeveSuperman (lançadas com o item, com poderes ativos).
-world.afterEvents.projectileHitEntity.subscribe((event) => {
+// Sopro Congelante CONTÍNUO: enquanto segurar o item, a cada 10 ticks espalha
+// partículas de neve em cone na frente do jogador (direção do olhar, alcance
+// ~10 blocos) e congela os mobs no cone: slowness por 100 ticks + dano.
+// Não é mais só uma bolinha de neve — o efeito principal é o sopro em cone.
+// Chamada pelo loop de vigilância (roda a cada 10 ticks).
+function soproCongelanteContinuo(player) {
     try {
-        const proj = event.projectile;
-        if (!proj || proj.typeId !== "minecraft:snowball") return;
-        if (!bolasNeveSuperman.has(proj.id)) return;
-        bolasNeveSuperman.delete(proj.id);
-        const alvo = event.getEntityHit().entity;
-        if (!alvo || alvo.typeId === "minecraft:player") return;
-        try { alvo.addEffect("minecraft:slowness", 100, { amplifier: 2 }); } catch (e) {}
-        try { alvo.applyDamage(4, { cause: "magic" }); } catch (e) {}
-        try { alvo.dimension.spawnParticle("minecraft:snowflake_particle", alvo.location); } catch (e) {}
-    } catch (e) { reportarErro("superman:sopro_hit", e); }
-});
-world.afterEvents.projectileHitBlock.subscribe((event) => {
-    try {
-        const proj = event.projectile;
-        if (proj && proj.typeId === "minecraft:snowball" && bolasNeveSuperman.has(proj.id)) {
-            bolasNeveSuperman.delete(proj.id);
+        const dim = player.dimension;
+        const view = player.getViewDirection();
+        const olho = { x: player.location.x, y: player.location.y + 1.6, z: player.location.z };
+        // Partículas de neve em cone na frente (5 pontos ao longo do olhar).
+        for (let d = 2; d <= 10; d += 2) {
+            const p = {
+                x: olho.x + view.x * d + (Math.random() - 0.5) * 1.2,
+                y: olho.y + view.y * d + (Math.random() - 0.5) * 0.8,
+                z: olho.z + view.z * d + (Math.random() - 0.5) * 1.2
+            };
+            try { dim.spawnParticle("minecraft:snowflake_particle", p); } catch (e) {}
         }
-    } catch (e) {}
-});
+        // Mobs no cone: direção parecida com o olhar (produto escalar > 0.7)
+        // e distância < 10 blocos.
+        const mobs = dim.getEntities({ location: player.location, maxDistance: 10, families: ["monster"] });
+        for (const mob of mobs) {
+            if (!mob.isValid() || mob.typeId === "minecraft:player") continue;
+            const dx = mob.location.x - player.location.x;
+            const dy = (mob.location.y + 1) - (player.location.y + 1.6);
+            const dz = mob.location.z - player.location.z;
+            const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+            if (dist < 1 || dist > 10) continue;
+            const dot = (dx * view.x + dy * view.y + dz * view.z) / dist;
+            if (dot < 0.7) continue;
+            try { mob.addEffect("minecraft:slowness", 100, { amplifier: 2 }); } catch (e) {}
+            try { mob.applyDamage(4, { cause: "magic" }); } catch (e) {}
+            try { dim.spawnParticle("minecraft:snowflake_particle", { x: mob.location.x, y: mob.location.y + 1, z: mob.location.z }); } catch (e) {}
+        }
+        if (system.currentTick % 20 === 0) {
+            try { player.runCommandAsync("playsound block.snow.break @s ~ ~ ~ 0.7 0.8"); } catch (e) {}
+        }
+    } catch (e) { reportarErro("superman:sopro_cone", e); }
+}
+
+// NOTA: os poderes de ataque NÃO usam mais itemUse (clique). Visão de Calor
+// dispara sozinha ao segurar o item e o Sopro Congelante é um sopro contínuo
+// ao segurar o item — ambos são acionados pelo loop de vigilância abaixo.
 
 // ==========================================
 // 4. VIGILÂNCIA DE PODERES, VOO CONTROLADO COM ÉLITRO E CONTADOR DO SUPERMAN
@@ -504,6 +594,11 @@ system.runInterval(() => {
         } else if (!temItemEquipado(p, ITEM_RAIO_X)) {
             raioXResumo.delete(p.id);
         }
+
+        // ── Visão de Calor AUTOMÁTICA e Sopro Congelante CONTÍNUO ──
+        // Disparam sozinhos ao SEGURAR o item (sem clicar), só com poderes ativos.
+        if (temItemEquipado(p, ITEM_CALOR)) calorAutomatico(p);
+        if (temItemEquipado(p, ITEM_GELO)) soproCongelanteContinuo(p);
 
         // ── HUD unificado: Superman + Domo + Mapa dos Domos (evita conflito de setActionBar) ──
         const ticksRestantes = temResistencia.duration;
