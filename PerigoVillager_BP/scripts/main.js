@@ -281,10 +281,10 @@ system.runInterval(() => {
                     view.y = 0;
                 }
 
-                // 2. Velocidade controlada: só acelera se a velocidade estiver abaixo do limite (1.35)
+                // 2. Velocidade controlada: só acelera se a velocidade estiver abaixo do limite (1.76, +30%)
                 // Isso evita que o impulso acumule e dispare sem controle
-                if (velAtual < 1.35) {
-                    const forca = Math.max(0.08, 0.28 * (1 - (velAtual / 1.35)));
+                if (velAtual < 1.76) {
+                    const forca = Math.max(0.104, 0.364 * (1 - (velAtual / 1.76)));
                     p.applyImpulse({
                         x: view.x * forca,
                         y: view.y * forca,
