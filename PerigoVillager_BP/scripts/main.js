@@ -35,6 +35,43 @@ function temItemEquipado(player, itemId) {
            (offhandItem && offhandItem.typeId === itemId);
 }
 
+// --- Poderes do Superman: itens especiais ---
+// IDs dos 3 itens de poder, dados pela Poção do Superman e removidos quando os
+// poderes acabam. Só funcionam com a tag "superman_ativo".
+const ITEM_RAIO_X = "calca14:visao_raio_x";
+const ITEM_CALOR = "calca14:visao_calor";
+const ITEM_GELO = "calca14:sopro_congelante";
+const ITENS_SUPERMAN = [ITEM_RAIO_X, ITEM_CALOR, ITEM_GELO];
+
+// Verifica se o jogador já tem o item no inventário ou equipado.
+function temItemNoInventario(player, itemId) {
+    if (temItemEquipado(player, itemId)) return true;
+    try {
+        const inv = player.getComponent("minecraft:inventory");
+        if (!inv || !inv.container) return false;
+        for (let i = 0; i < inv.container.size; i++) {
+            const it = inv.container.getItem(i);
+            if (it && it.typeId === itemId) return true;
+        }
+    } catch (e) { /* sem inventário acessível: trata como não tem */ }
+    return false;
+}
+
+// Dá 1 unidade do item ao jogador, se ele ainda não tiver. Retorna true se deu.
+function darItemSuperman(player, itemId) {
+    try {
+        if (temItemNoInventario(player, itemId)) return false;
+        const inv = player.getComponent("minecraft:inventory");
+        if (inv && inv.container) {
+            const sobra = inv.container.addItem(new ItemStack(itemId, 1));
+            if (!sobra) return true;
+        }
+    } catch (e) { reportarErro("superman:dar_item", e); }
+    // Fallback via comando caso o inventário esteja cheio/inacessível.
+    try { player.runCommandAsync(`give @s ${itemId} 1`); return true; }
+    catch (e) { reportarErro("superman:dar_item_give", e); return false; }
+}
+
 function reportarErro(contexto, erro) {
     // Silencia erros esperados de chunk não carregado
     if (erro.message && erro.message.includes("not in a chunk currently loaded")) return;
@@ -240,11 +277,166 @@ world.afterEvents.itemCompleteUse.subscribe((event) => {
 
         player.addTag("superman_ativo");
 
+        // Entrega os 3 itens de poder (só se o jogador ainda não tiver cada um).
+        // Eles somem do inventário quando os poderes acabarem (ver vigilância).
+        for (const idPoder of ITENS_SUPERMAN) darItemSuperman(player, idPoder);
+
         // Habilita voo se Education Edition estiver ativo
         player.runCommandAsync("ability @s mayfly true");
 
         player.sendMessage("§e§lVocê ganhou os poderes do Superman! Ao planar com a Élitro (Elytra), você tem propulsão infinita e voa como um foguete!");
+        player.sendMessage("§b§l[Superman] §fVocê recebeu: Visão de Raio-X, Visão de Calor e Sopro Congelante. Segure cada item para usar o poder — eles somem quando os poderes acabarem!");
     }
+});
+
+// ==========================================
+// 3B. PODERES DO SUPERMAN: RAIO-X, VISÃO DE CALOR E SOPRO CONGELANTE
+// ==========================================
+// LIMITAÇÃO DO RAIO-X (Bedrock): a API @minecraft/server NÃO tem como deixar
+// blocos transparentes na tela — não existe efeito de "ver através" de verdade.
+// O raio-x aqui é um RADAR: o script lê os blocos ao redor com getBlock e marca
+// o que encontrou com partículas visíveis através da parede, além de mostrar o
+// resumo no HUD. Minérios = amarelo, mobs = vermelho, estruturas = verde.
+const MINERIOS_RAIO_X = new Set([
+    "minecraft:diamond_ore", "minecraft:deepslate_diamond_ore",
+    "minecraft:gold_ore", "minecraft:deepslate_gold_ore",
+    "minecraft:iron_ore", "minecraft:deepslate_iron_ore",
+    "minecraft:emerald_ore", "minecraft:deepslate_emerald_ore",
+    "minecraft:coal_ore", "minecraft:deepslate_coal_ore",
+    "minecraft:redstone_ore", "minecraft:deepslate_redstone_ore",
+    "minecraft:lapis_ore", "minecraft:deepslate_lapis_ore",
+    "minecraft:copper_ore", "minecraft:deepslate_copper_ore",
+    "minecraft:ancient_debris"
+]);
+// Estruturas não têm uma lista pronta na API: detectamos por blocos
+// característicos delas (spawner, baú, pedra musgosa).
+const ESTRUTURAS_RAIO_X = new Set([
+    "minecraft:mob_spawner", "minecraft:chest", "minecraft:trapped_chest",
+    "minecraft:mossy_cobblestone", "minecraft:mossy_stone_bricks",
+    "minecraft:mossy_cobblestone_stairs", "minecraft:chiseled_stone_bricks"
+]);
+// jogadorId -> resumo da última varredura, exibido no HUD do Superman.
+const raioXResumo = new Map();
+
+// Varredura do raio-x: minérios num raio de 20 blocos, mobs num raio de 30 e
+// blocos indicadores de estrutura num raio de 20. Limites por varredura para
+// não gerar lag: no máximo 20 minérios, 10 mobs e 5 estruturas.
+function varreduraRaioX(player) {
+    try {
+        const dim = player.dimension;
+        const cx = Math.floor(player.location.x);
+        const cy = Math.floor(player.location.y);
+        const cz = Math.floor(player.location.z);
+        let nMinerios = 0, nEstruturas = 0;
+        const R = 20, ALT = 10;
+        for (let dx = -R; dx <= R && (nMinerios < 20 || nEstruturas < 5); dx++) {
+            for (let dz = -R; dz <= R && (nMinerios < 20 || nEstruturas < 5); dz++) {
+                // Só varre perto do nível do jogador (evita 69 mil getBlock por varredura).
+                for (let dy = -ALT; dy <= ALT; dy++) {
+                    if (nMinerios >= 20 && nEstruturas >= 5) break;
+                    let bloco;
+                    try {
+                        bloco = dim.getBlock({ x: cx + dx, y: cy + dy, z: cz + dz });
+                    } catch (e) { continue; }
+                    if (!bloco) continue;
+                    const pos = { x: cx + dx + 0.5, y: cy + dy + 0.5, z: cz + dz + 0.5 };
+                    if (nMinerios < 20 && MINERIOS_RAIO_X.has(bloco.typeId)) {
+                        nMinerios++;
+                        try { dim.spawnParticle("minecraft:electric_spark_particle", pos); } catch (e) {}
+                    } else if (nEstruturas < 5 && ESTRUTURAS_RAIO_X.has(bloco.typeId)) {
+                        nEstruturas++;
+                        try { dim.spawnParticle("minecraft:totem_particle", pos); } catch (e) {}
+                    }
+                }
+            }
+        }
+        // Mobs: usa getEntities como o Totem da Morte já faz.
+        let nMobs = 0;
+        try {
+            const mobs = dim.getEntities({ location: player.location, maxDistance: 30, families: ["monster"] });
+            for (const mob of mobs) {
+                if (nMobs >= 10) break;
+                if (mob.typeId === "minecraft:player") continue;
+                nMobs++;
+                try { dim.spawnParticle("minecraft:basic_flame_particle", { x: mob.location.x, y: mob.location.y + 1, z: mob.location.z }); } catch (e) {}
+            }
+        } catch (e) { reportarErro("raio_x:mobs", e); }
+        raioXResumo.set(player.id, `§eRaio-X: §f${nMinerios} min. §c${nMobs} mobs §a${nEstruturas} estr.`);
+    } catch (e) { reportarErro("raio_x:varredura", e); }
+}
+
+// Cooldowns dos ataques (jogadorId -> tick do último uso).
+const cooldownCalor = new Map();
+const cooldownGelo = new Map();
+// IDs das bolas de neve lançadas pelo Sopro Congelante, para aplicar lentidão
+// ao acertar. Abordagem: rastrear o projétil spawnado (ver projectileHitEntity
+// abaixo). Se o projétil não puder ser identificado, o fallback é a lentidão
+// aplicada ao primeiro mob na linha de visão no itemUse (não usado: o rastreio
+// por ID é o caminho principal e o evento do projétil já existe no addon).
+const bolasNeveSuperman = new Set();
+
+// Lança um projétil (fireball ou snowball) na direção do olhar do jogador.
+function lancarProjetilSuperman(player, tipoProjetil) {
+    try {
+        const view = player.getViewDirection();
+        const olho = { x: player.location.x, y: player.location.y + 1.6, z: player.location.z };
+        const origem = { x: olho.x + view.x, y: olho.y + view.y, z: olho.z + view.z };
+        const projetil = player.dimension.spawnEntity(tipoProjetil, origem);
+        try { projetil.applyImpulse({ x: view.x * 2.5, y: view.y * 2.5, z: view.z * 2.5 }); } catch (e) {}
+        return projetil;
+    } catch (e) { reportarErro("superman:lancar_projetil", e); return null; }
+}
+
+// Uso dos itens de ataque: Visão de Calor (bola de fogo) e Sopro Congelante
+// (bola de neve). Só funcionam com a tag superman_ativo.
+world.afterEvents.itemUse.subscribe((event) => {
+    const player = event.source;
+    if (!player || player.typeId !== "minecraft:player") return;
+    if (!player.hasTag("superman_ativo")) return;
+    const tick = system.currentTick;
+    try {
+        if (event.itemStack.typeId === ITEM_CALOR) {
+            const ultimo = cooldownCalor.get(player.id) ?? -100;
+            if (tick - ultimo < 20) return; // cooldown: 20 ticks = 1s
+            cooldownCalor.set(player.id, tick);
+            lancarProjetilSuperman(player, "minecraft:fireball");
+            try { player.runCommandAsync("playsound item.firecharge.use @s ~ ~ ~ 1 1"); } catch (e) {}
+            try { player.runCommandAsync("particle minecraft:basic_flame_particle ~ ~1.6 ~"); } catch (e) {}
+        } else if (event.itemStack.typeId === ITEM_GELO) {
+            const ultimo = cooldownGelo.get(player.id) ?? -100;
+            if (tick - ultimo < 10) return; // cooldown: 10 ticks = 0,5s
+            cooldownGelo.set(player.id, tick);
+            const bola = lancarProjetilSuperman(player, "minecraft:snowball");
+            if (bola) bolasNeveSuperman.add(bola.id);
+            try { player.runCommandAsync("playsound block.snow.break @s ~ ~ ~ 1 1"); } catch (e) {}
+            try { player.runCommandAsync("particle minecraft:snowflake_particle ~ ~1.6 ~"); } catch (e) {}
+        }
+    } catch (e) { reportarErro("superman:itemUse_poderes", e); }
+});
+
+// Quando a bola de neve do Sopro Congelante acerta uma entidade: lentidão
+// por 100 ticks + dano moderado. Só vale para as bolas rastreadas em
+// bolasNeveSuperman (lançadas com o item, com poderes ativos).
+world.afterEvents.projectileHitEntity.subscribe((event) => {
+    try {
+        const proj = event.projectile;
+        if (!proj || proj.typeId !== "minecraft:snowball") return;
+        if (!bolasNeveSuperman.has(proj.id)) return;
+        bolasNeveSuperman.delete(proj.id);
+        const alvo = event.getEntityHit().entity;
+        if (!alvo || alvo.typeId === "minecraft:player") return;
+        try { alvo.addEffect("minecraft:slowness", 100, { amplifier: 2 }); } catch (e) {}
+        try { alvo.applyDamage(4, { cause: "magic" }); } catch (e) {}
+        try { alvo.dimension.spawnParticle("minecraft:snowflake_particle", alvo.location); } catch (e) {}
+    } catch (e) { reportarErro("superman:sopro_hit", e); }
+});
+world.afterEvents.projectileHitBlock.subscribe((event) => {
+    try {
+        const proj = event.projectile;
+        if (proj && proj.typeId === "minecraft:snowball" && bolasNeveSuperman.has(proj.id)) {
+            bolasNeveSuperman.delete(proj.id);
+        }
+    } catch (e) {}
 });
 
 // ==========================================
@@ -264,7 +456,13 @@ system.runInterval(() => {
         if (!temResistencia) {
             p.removeTag("superman_ativo");
             p.runCommandAsync("ability @s mayfly false");
+            // Os 3 itens de poder somem junto com os poderes.
+            for (const idPoder of ITENS_SUPERMAN) {
+                p.runCommandAsync(`clear @s ${idPoder}`);
+            }
+            raioXResumo.delete(p.id);
             p.sendMessage("§c§lSeus poderes se esgotaram!");
+            p.sendMessage("§c§l[Superman] §fA Visão de Raio-X, a Visão de Calor e o Sopro Congelante sumiram junto com os poderes.");
             continue;
         }
 
@@ -300,6 +498,13 @@ system.runInterval(() => {
             }
         } catch (e) { reportarErro("superman:elytra_fly", e); }
 
+        // ── Visão de Raio-X: varredura a cada 20 ticks, só segurando o item ──
+        if (temItemEquipado(p, ITEM_RAIO_X) && system.currentTick % 20 === 0) {
+            varreduraRaioX(p);
+        } else if (!temItemEquipado(p, ITEM_RAIO_X)) {
+            raioXResumo.delete(p.id);
+        }
+
         // ── HUD unificado: Superman + Domo + Mapa dos Domos (evita conflito de setActionBar) ──
         const ticksRestantes = temResistencia.duration;
         const totalSegundos = Math.ceil(ticksRestantes / 20);
@@ -312,7 +517,8 @@ system.runInterval(() => {
                 ? `${minutos}m ${segundos}s`
                 : `${segundos}s`;
 
-        hudSuperLinhas.set(p.id, `§b§l🛡 Superman §r§7| §fPoderes: §a${tempoStr}`);
+        const resumoRaioX = raioXResumo.get(p.id);
+        hudSuperLinhas.set(p.id, `§b§l🛡 Superman §r§7| §fPoderes: §a${tempoStr}` + (resumoRaioX ? ` §8| ${resumoRaioX}` : ""));
     }
 
     for (const p of world.getPlayers()) {
