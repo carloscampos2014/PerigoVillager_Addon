@@ -806,22 +806,155 @@ system.run(() => {
             for (const domo of lista) {
                 const chave = getChaveDomo(domo.dim, domo.x, domo.y, domo.z);
                 domosProtecao.set(chave, domo);
+                // Domo criado antes desta função existir: ilumina agora.
+                // Se já tem luzes registradas, elas já estão no mundo.
+                if (!domo.luzes || domo.luzes.length === 0) {
+                    agendarLuzesDomo(chave, domo);
+                }
             }
         }
     } catch (e) { reportarErro("carregar_domos", e); }
 });
 
+// ==========================================
+// 6A. ILUMINAÇÃO DO DOMO COM BLOCOS DE LUZ INVISÍVEIS
+// ==========================================
+// A área do domo (raio 64) fica iluminada no escuro como se fosse dia:
+// blocos minecraft:light_block nível 15, invisíveis, numa grade espaçada
+// de 6 blocos. Um bloco de luz nível 15 ilumina ~15 blocos ao redor,
+// então a grade de 6 blocos cobre toda a área com folga.
+// - Os blocos de luz ficam SEMPRE enquanto o domo existir (de dia eles
+//   são invisíveis e não mudam nada; à noite iluminam a área). Não há
+//   liga/desliga por horário para não complicar com reload de mundo.
+// - Só é colocado onde já há AR (o comando setblock usa "replace air"),
+//   nunca substitui bloco sólido, planta, tocha ou construção do jogador.
+// - Altura: procura o primeiro ar de domo.y+1 até domo.y+6 em cada coluna
+//   da grade, para acompanhar terrenos com pequenas subidas; em vales a
+//   luz fica flutuando 1-2 blocos acima do chão e ilumina do mesmo jeito.
+// - As posições ficam salvas em domo.luzes (persistidas junto com os
+//   domos) para a limpeza completa quando o domo for removido.
+// - Sem lag: a colocação/remoção é feita em lotes de 25 por passada do
+//   loop do domo (que roda a cada 2 ticks), nunca o domo inteiro de uma vez.
+const PASSO_GRADE_LUZ = 6;      // espaçamento da grade (blocos)
+const RAIO_GRADE_LUZ = 60;      // grade cobre até 60 blocos do centro (raio do domo: 64)
+const LOTE_LUZ_POR_PASSADA = 25;
+const ALTURA_LUZ_MIN = 1;       // procura ar a partir de domo.y + 1
+const ALTURA_LUZ_MAX = 6;       // ... até domo.y + 6
+
+// Filas de trabalho (processadas em lotes pelo loop do domo).
+// Colocar: { dim, x, z, domoChave, tentativas } — o Y é resolvido na hora (primeiro ar).
+// Remover: { dim, x, y, z, tentativas }
+const filaLuzesColocar = [];
+const filaLuzesRemover = [];
+
+// Gera as colunas (x, z) da grade dentro do raio da luz do domo.
+function colunasGradeLuzDomo(domo) {
+    const colunas = [];
+    for (let dx = -RAIO_GRADE_LUZ; dx <= RAIO_GRADE_LUZ; dx += PASSO_GRADE_LUZ) {
+        for (let dz = -RAIO_GRADE_LUZ; dz <= RAIO_GRADE_LUZ; dz += PASSO_GRADE_LUZ) {
+            if (dx * dx + dz * dz > RAIO_GRADE_LUZ * RAIO_GRADE_LUZ) continue;
+            colunas.push({ x: domo.x + dx, z: domo.z + dz });
+        }
+    }
+    return colunas;
+}
+
+// Agenda a iluminação de um domo recém-criado (colocação em lotes).
+function agendarLuzesDomo(chave, domo) {
+    if (!domo.luzes) domo.luzes = [];
+    for (const col of colunasGradeLuzDomo(domo)) {
+        filaLuzesColocar.push({ dim: domo.dim, x: col.x, z: col.z, domoChave: chave, tentativas: 0 });
+    }
+}
+
+// Agenda a remoção de todas as luzes de um domo (limpeza em lotes).
+// Só remove blocos que ainda são light_block — se o jogador construiu
+// algo no lugar da luz, a construção é preservada.
+function agendarRemocaoLuzesDomo(domo) {
+    if (!domo.luzes) return;
+    for (const pos of domo.luzes) {
+        filaLuzesRemover.push({ dim: domo.dim, x: pos.x, y: pos.y, z: pos.z, tentativas: 0 });
+    }
+    domo.luzes = [];
+}
+
+// Processa um lote das filas de luz. Chamado pelo loop do domo.
+function processarFilasLuzDomo() {
+    // ── Colocar luzes ──
+    let colocouAlguma = false;
+    for (let i = 0; i < LOTE_LUZ_POR_PASSADA && filaLuzesColocar.length > 0; i++) {
+        const item = filaLuzesColocar.shift();
+        const domo = domosProtecao.get(item.domoChave);
+        if (!domo) continue; // domo removido antes de a luz ser colocada
+        try {
+            const dim = world.getDimension(item.dim);
+            // Procura o primeiro ar de domo.y+1 até domo.y+6 nesta coluna.
+            // Se já houver um bloco de luz nosso nessa faixa (ex.: reload
+            // do script), só registra a posição, sem colocar outro.
+            let alvoY = null;
+            let jaExiste = false;
+            let chunkDescarregado = false;
+            for (let dy = ALTURA_LUZ_MIN; dy <= ALTURA_LUZ_MAX; dy++) {
+                const bloco = dim.getBlock({ x: item.x, y: domo.y + dy, z: item.z });
+                if (!bloco) { chunkDescarregado = true; break; }
+                if (bloco.typeId === "minecraft:light_block") { alvoY = domo.y + dy; jaExiste = true; break; }
+                if (bloco.typeId === "minecraft:air") { alvoY = domo.y + dy; break; }
+            }
+            if (chunkDescarregado) {
+                // Chunk ainda descarregado (borda do domo longe do jogador):
+                // tenta de novo depois, com limite de tentativas.
+                item.tentativas = (item.tentativas || 0) + 1;
+                if (item.tentativas < 1800) filaLuzesColocar.push(item);
+                continue;
+            }
+            if (alvoY === null) {
+                // Sem ar na coluna (morro alto): pula, as colunas vizinhas cobrem.
+                continue;
+            }
+            if (!jaExiste) {
+                dim.runCommandAsync(`setblock ${item.x} ${alvoY} ${item.z} light[block_light_level=15] replace air`);
+            }
+            domo.luzes.push({ x: item.x, y: alvoY, z: item.z });
+            colocouAlguma = true;
+        } catch (e) { reportarErro("domo:luz_colocar", e); }
+    }
+    // Salva a lista de luzes colocadas (para a limpeza após reload de mundo).
+    if (colocouAlguma) salvarDomosPersistidos();
+
+    // ── Remover luzes ──
+    for (let i = 0; i < LOTE_LUZ_POR_PASSADA && filaLuzesRemover.length > 0; i++) {
+        const item = filaLuzesRemover.shift();
+        try {
+            const dim = world.getDimension(item.dim);
+            const bloco = dim.getBlock({ x: item.x, y: item.y, z: item.z });
+            if (!bloco) {
+                // Chunk descarregado: tenta de novo depois (limite de tentativas).
+                item.tentativas++;
+                if (item.tentativas < 1800) filaLuzesRemover.push(item);
+                continue;
+            }
+            // Só apaga se ainda for bloco de luz (preserva construção do jogador).
+            if (bloco.typeId === "minecraft:light_block") {
+                dim.runCommandAsync(`setblock ${item.x} ${item.y} ${item.z} air`);
+            }
+        } catch (e) { reportarErro("domo:luz_remover", e); }
+    }
+}
+
 world.afterEvents.playerPlaceBlock.subscribe((event) => {
     const { block } = event;
     if (block.typeId === "calca14:domo_protecao") {
         const chave = getChaveDomo(block.dimension.id, block.location.x, block.location.y, block.location.z);
-        domosProtecao.set(chave, {
+        const novoDomo = {
             dim: block.dimension.id,
             x: Math.floor(block.location.x),
             y: Math.floor(block.location.y),
-            z: Math.floor(block.location.z)
-        });
+            z: Math.floor(block.location.z),
+            luzes: []
+        };
+        domosProtecao.set(chave, novoDomo);
         salvarDomosPersistidos();
+        agendarLuzesDomo(chave, novoDomo);
         block.dimension.runCommandAsync(`playsound beacon.activate @a ${block.location.x} ${block.location.y} ${block.location.z} 1 1`);
         block.dimension.spawnParticle("minecraft:totem_particle", { x: block.location.x + 0.5, y: block.location.y + 1, z: block.location.z + 0.5 });
         for (const p of world.getPlayers()) {
@@ -834,6 +967,8 @@ world.afterEvents.playerBreakBlock.subscribe((event) => {
     const { block } = event;
     if (block.typeId === "calca14:domo_protecao") {
         const chave = getChaveDomo(block.dimension.id, block.location.x, block.location.y, block.location.z);
+        const domoRemovido = domosProtecao.get(chave);
+        if (domoRemovido) agendarRemocaoLuzesDomo(domoRemovido);
         domosProtecao.delete(chave);
         salvarDomosPersistidos();
         block.dimension.runCommandAsync(`playsound beacon.deactivate @a ${block.location.x} ${block.location.y} ${block.location.z} 1 1`);
@@ -885,6 +1020,7 @@ system.runInterval(() => {
 
             // Bloco realmente não existe mais no local
             if (blocoAtual.typeId !== "calca14:domo_protecao") {
+                agendarRemocaoLuzesDomo(domo);
                 domosProtecao.delete(chave);
                 salvarDomosPersistidos();
                 continue;
@@ -970,6 +1106,7 @@ system.runInterval(() => {
             reportarErro("domo:loop", e);
         }
     }
+    processarFilasLuzDomo();
     atualizarHudDomos();
 }, 2);
 
