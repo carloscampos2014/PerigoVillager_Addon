@@ -36,12 +36,11 @@ function temItemEquipado(player, itemId) {
 }
 
 // --- Poderes do Superman: itens especiais ---
-// IDs dos 3 itens de poder, dados pela Poção do Superman e removidos quando os
+// IDs dos 2 itens de poder, dados pela Poção do Superman e removidos quando os
 // poderes acabam. Só funcionam com a tag "superman_ativo".
-const ITEM_RAIO_X = "calca14:visao_raio_x";
 const ITEM_CALOR = "calca14:visao_calor";
 const ITEM_GELO = "calca14:sopro_congelante";
-const ITENS_SUPERMAN = [ITEM_RAIO_X, ITEM_CALOR, ITEM_GELO];
+const ITENS_SUPERMAN = [ITEM_CALOR, ITEM_GELO];
 
 // Verifica se o jogador já tem o item no inventário ou equipado.
 function temItemNoInventario(player, itemId) {
@@ -277,7 +276,7 @@ world.afterEvents.itemCompleteUse.subscribe((event) => {
 
         player.addTag("superman_ativo");
 
-        // Entrega os 3 itens de poder (só se o jogador ainda não tiver cada um).
+        // Entrega os 2 itens de poder (só se o jogador ainda não tiver cada um).
         // Eles somem do inventário quando os poderes acabarem (ver vigilância).
         for (const idPoder of ITENS_SUPERMAN) darItemSuperman(player, idPoder);
 
@@ -285,142 +284,19 @@ world.afterEvents.itemCompleteUse.subscribe((event) => {
         player.runCommandAsync("ability @s mayfly true");
 
         player.sendMessage("§e§lVocê ganhou os poderes do Superman! Ao planar com a Élitro (Elytra), você tem propulsão infinita e voa como um foguete!");
-        player.sendMessage("§b§l[Superman] §fVocê recebeu: Visão de Raio-X, Visão de Calor e Sopro Congelante. Segure cada item para usar o poder — eles somem quando os poderes acabarem!");
+        player.sendMessage("§b§l[Superman] §fVocê recebeu: Visão de Calor e Sopro Congelante. Segure cada item para usar o poder — eles somem quando os poderes acabarem!");
     }
 });
 
 // ==========================================
-// 3B. PODERES DO SUPERMAN: RAIO-X, VISÃO DE CALOR E SOPRO CONGELANTE
+// 3B. PODERES DO SUPERMAN: VISÃO DE CALOR E SOPRO CONGELANTE
 // ==========================================
-// LIMITAÇÃO DO RAIO-X (Bedrock): a API @minecraft/server NÃO tem como deixar
-// blocos transparentes na tela — não existe efeito de "ver através" de verdade.
-// O raio-x aqui é um RADAR: o script lê os blocos ao redor com getBlock e marca
-// só os alvos MAIS PRÓXIMOS com partículas, além de mostrar no HUD o nome, a
-// distância, a direção cardeal e as coordenadas XYZ exatas de cada um.
-// Minérios = amarelo, mobs = vermelho, estruturas = verde.
 // LIMITAÇÃO DA BOLA DE FOGO: "fireball" (a do ghast) NÃO é summonable no Bedrock
 // (is_summonable = false no arquivo de definição da entidade) — tentar
 // spawná-la dá o erro "Invalid value passed to argument [0]". Por isso a
 // Visão de Calor usa "minecraft:small_fireball" (que É summonable) e, se
 // ele falhar, cai para um raycast de fogo (partículas + dano na linha do
 // olhar). O erro antigo foi silenciado: nunca mais spamma o chat.
-const MINERIOS_RAIO_X = new Set([
-    "minecraft:diamond_ore", "minecraft:deepslate_diamond_ore",
-    "minecraft:gold_ore", "minecraft:deepslate_gold_ore",
-    "minecraft:iron_ore", "minecraft:deepslate_iron_ore",
-    "minecraft:emerald_ore", "minecraft:deepslate_emerald_ore",
-    "minecraft:coal_ore", "minecraft:deepslate_coal_ore",
-    "minecraft:redstone_ore", "minecraft:deepslate_redstone_ore",
-    "minecraft:lapis_ore", "minecraft:deepslate_lapis_ore",
-    "minecraft:copper_ore", "minecraft:deepslate_copper_ore",
-    "minecraft:ancient_debris"
-]);
-const NOME_MINERIO = {
-    "minecraft:diamond_ore": "Diamante", "minecraft:deepslate_diamond_ore": "Diamante",
-    "minecraft:gold_ore": "Ouro", "minecraft:deepslate_gold_ore": "Ouro",
-    "minecraft:iron_ore": "Ferro", "minecraft:deepslate_iron_ore": "Ferro",
-    "minecraft:emerald_ore": "Esmeralda", "minecraft:deepslate_emerald_ore": "Esmeralda",
-    "minecraft:coal_ore": "Carvão", "minecraft:deepslate_coal_ore": "Carvão",
-    "minecraft:redstone_ore": "Redstone", "minecraft:deepslate_redstone_ore": "Redstone",
-    "minecraft:lapis_ore": "Lápis", "minecraft:deepslate_lapis_ore": "Lápis",
-    "minecraft:copper_ore": "Cobre", "minecraft:deepslate_copper_ore": "Cobre",
-    "minecraft:ancient_debris": "Netherita"
-};
-// Estruturas não têm uma lista pronta na API: detectamos por blocos
-// característicos delas (spawner, baú, pedra musgosa).
-const ESTRUTURAS_RAIO_X = new Set([
-    "minecraft:mob_spawner", "minecraft:chest", "minecraft:trapped_chest",
-    "minecraft:mossy_cobblestone", "minecraft:mossy_stone_bricks",
-    "minecraft:mossy_cobblestone_stairs", "minecraft:chiseled_stone_bricks"
-]);
-// jogadorId -> resumo da última varredura, exibido no HUD do Superman.
-const raioXResumo = new Map();
-
-function nomeAmigavelEntidade(typeId) {
-    const curto = String(typeId || "").replace("minecraft:", "").replace(/_/g, " ");
-    return curto.charAt(0).toUpperCase() + curto.slice(1);
-}
-
-function dist3D(a, b) {
-    const dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
-    return Math.sqrt(dx * dx + dy * dy + dz * dz);
-}
-
-// Varredura do raio-x: só os MAIS PRÓXIMOS, ordenados por distância —
-// no máximo 3 minérios, 3 mobs e 1 estrutura por varredura. Só esses
-// alvos ganham partículas, para dar para entender o que está onde.
-// O HUD mostra, para o alvo mais próximo de cada tipo, nome, distância,
-// direção cardeal e coordenadas XYZ exatas.
-function varreduraRaioX(player) {
-    try {
-        const dim = player.dimension;
-        const cx = Math.floor(player.location.x);
-        const cy = Math.floor(player.location.y);
-        const cz = Math.floor(player.location.z);
-        const origem = player.location;
-        const minerios = [];
-        const estruturas = [];
-        const R = 20, ALT = 10;
-        for (let dx = -R; dx <= R; dx++) {
-            for (let dz = -R; dz <= R; dz++) {
-                for (let dy = -ALT; dy <= ALT; dy++) {
-                    let bloco;
-                    try {
-                        bloco = dim.getBlock({ x: cx + dx, y: cy + dy, z: cz + dz });
-                    } catch (e) { continue; }
-                    if (!bloco) continue;
-                    const pos = { x: cx + dx + 0.5, y: cy + dy + 0.5, z: cz + dz + 0.5 };
-                    if (MINERIOS_RAIO_X.has(bloco.typeId)) {
-                        minerios.push({ nome: NOME_MINERIO[bloco.typeId] || bloco.typeId, dist: dist3D(origem, pos), pos });
-                    } else if (ESTRUTURAS_RAIO_X.has(bloco.typeId)) {
-                        estruturas.push({ nome: "Estrutura", dist: dist3D(origem, pos), pos });
-                    }
-                }
-            }
-        }
-        minerios.sort((a, b) => a.dist - b.dist);
-        estruturas.sort((a, b) => a.dist - b.dist);
-        const topMinerios = minerios.slice(0, 3);
-        const topEstruturas = estruturas.slice(0, 1);
-        for (const m of topMinerios) {
-            try { dim.spawnParticle("minecraft:electric_spark_particle", m.pos); } catch (e) {}
-        }
-        for (const s of topEstruturas) {
-            try { dim.spawnParticle("minecraft:totem_particle", s.pos); } catch (e) {}
-        }
-        // Mobs: usa getEntities como o Totem da Morte já faz.
-        const mobs = [];
-        try {
-            const encontrados = dim.getEntities({ location: player.location, maxDistance: 30, families: ["monster"] });
-            for (const mob of encontrados) {
-                if (!mob.isValid() || mob.typeId === "minecraft:player") continue;
-                mobs.push({ nome: nomeAmigavelEntidade(mob.typeId), dist: dist3D(origem, mob.location), pos: { x: mob.location.x, y: mob.location.y + 1, z: mob.location.z } });
-            }
-        } catch (e) { reportarErro("raio_x:mobs", e); }
-        mobs.sort((a, b) => a.dist - b.dist);
-        const topMobs = mobs.slice(0, 3);
-        for (const m of topMobs) {
-            try { dim.spawnParticle("minecraft:basic_flame_particle", m.pos); } catch (e) {}
-        }
-        // HUD com a posição EXATA do alvo mais próximo de cada tipo.
-        const partes = [];
-        const fmt = (alvo) => {
-            const d = Math.floor(alvo.dist);
-            const dir = direcaoCardeal(alvo.pos.x - origem.x, alvo.pos.z - origem.z);
-            const x = Math.floor(alvo.pos.x), y = Math.floor(alvo.pos.y), z = Math.floor(alvo.pos.z);
-            return `${alvo.nome} ${d}b ${dir} (${x}, ${y}, ${z})`;
-        };
-        if (topMinerios.length > 0) partes.push(`§e${fmt(topMinerios[0])}`);
-        if (topMobs.length > 0) partes.push(`§c${fmt(topMobs[0])}`);
-        if (topEstruturas.length > 0) partes.push(`§a${fmt(topEstruturas[0])}`);
-        if (partes.length === 0) {
-            raioXResumo.set(player.id, "§eRaio-X: §fnada perto");
-        } else {
-            raioXResumo.set(player.id, `§eRaio-X: §f${partes.join(" §8| ")}`);
-        }
-    } catch (e) { reportarErro("raio_x:varredura", e); }
-}
-
 // Cooldown da Visão de Calor automática (jogadorId -> tick do último disparo).
 const cooldownCalor = new Map();
 
@@ -546,13 +422,12 @@ system.runInterval(() => {
         if (!temResistencia) {
             p.removeTag("superman_ativo");
             p.runCommandAsync("ability @s mayfly false");
-            // Os 3 itens de poder somem junto com os poderes.
+            // Os 2 itens de poder somem junto com os poderes.
             for (const idPoder of ITENS_SUPERMAN) {
                 p.runCommandAsync(`clear @s ${idPoder}`);
             }
-            raioXResumo.delete(p.id);
             p.sendMessage("§c§lSeus poderes se esgotaram!");
-            p.sendMessage("§c§l[Superman] §fA Visão de Raio-X, a Visão de Calor e o Sopro Congelante sumiram junto com os poderes.");
+            p.sendMessage("§c§l[Superman] §fA Visão de Calor e o Sopro Congelante sumiram junto com os poderes.");
             continue;
         }
 
@@ -588,13 +463,6 @@ system.runInterval(() => {
             }
         } catch (e) { reportarErro("superman:elytra_fly", e); }
 
-        // ── Visão de Raio-X: varredura a cada 20 ticks, só segurando o item ──
-        if (temItemEquipado(p, ITEM_RAIO_X) && system.currentTick % 20 === 0) {
-            varreduraRaioX(p);
-        } else if (!temItemEquipado(p, ITEM_RAIO_X)) {
-            raioXResumo.delete(p.id);
-        }
-
         // ── Visão de Calor AUTOMÁTICA e Sopro Congelante CONTÍNUO ──
         // Disparam sozinhos ao SEGURAR o item (sem clicar), só com poderes ativos.
         if (temItemEquipado(p, ITEM_CALOR)) calorAutomatico(p);
@@ -612,8 +480,7 @@ system.runInterval(() => {
                 ? `${minutos}m ${segundos}s`
                 : `${segundos}s`;
 
-        const resumoRaioX = raioXResumo.get(p.id);
-        hudSuperLinhas.set(p.id, `§b§l🛡 Superman §r§7| §fPoderes: §a${tempoStr}` + (resumoRaioX ? ` §8| ${resumoRaioX}` : ""));
+        hudSuperLinhas.set(p.id, `§b§l🛡 Superman §r§7| §fPoderes: §a${tempoStr}`);
     }
 
     for (const p of world.getPlayers()) {

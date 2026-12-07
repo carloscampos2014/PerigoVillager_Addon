@@ -8,9 +8,6 @@
     "fire_arrow": {
       "textures": "textures/items/fire_arrow"
     },
-    "calca14_visao_raio_x": {
-      "textures": "textures/items/ender_eye"
-    },
     "calca14_visao_calor": {
       "textures": "textures/items/blaze_powder"
     },
