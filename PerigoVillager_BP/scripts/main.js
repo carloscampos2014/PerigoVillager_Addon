@@ -291,54 +291,68 @@ world.afterEvents.itemCompleteUse.subscribe((event) => {
 // ==========================================
 // 3B. PODERES DO SUPERMAN: VISÃO DE CALOR E SOPRO CONGELANTE
 // ==========================================
-// LIMITAÇÃO DA BOLA DE FOGO: "fireball" (a do ghast) NÃO é summonable no Bedrock
-// (is_summonable = false no arquivo de definição da entidade) — tentar
-// spawná-la dá o erro "Invalid value passed to argument [0]". Por isso a
-// Visão de Calor usa "minecraft:small_fireball" (que É summonable) e, se
-// ele falhar, cai para um raycast de fogo. A bola é vigiada até o impacto:
-// TUDO que o olhar atinge pega fogo — qualquer entidade fica em chamas e o
-// bloco atingido é incendiado. O erro antigo foi silenciado: nunca mais
-// spamma o chat.
+// VISÃO DE CALOR — SEM projétil e SEM explosão. A ignição é um raycast
+// direto, puro: parte dos olhos do jogador, segue a direção exata do
+// olhar até 30 blocos e incendeia o primeiro alvo que atinge. Não há
+// bola de fogo, não há explosão e nada depende da física de projétil —
+// por isso funciona igual no chão, parado e VOANDO (Elytra/mayfly):
+// o raycast é geometria (olhos + direção do olhar), não velocidade.
+// Voando alto e mirando para baixo, o raycast desce até o chão/alvo
+// lá embaixo e incendeia lá, sem parar no ar.
+// TUDO que o olhar atinge pega fogo — qualquer entidade fica em chamas
+// e o bloco atingido é incendiado. A fireball do ghast NÃO é summonable
+// no Bedrock, por isso ela nunca é usada aqui.
 // Cooldown da Visão de Calor automática (jogadorId -> tick do último disparo).
 const cooldownCalor = new Map();
 
-// Raycast de fogo (fallback): partículas de fogo ao longo da direção do
-// olhar até 20 blocos. TUDO que estiver no caminho pega fogo de verdade:
-// qualquer entidade (mob hostil, passivo ou outro jogador) fica em chamas
+// Blocos que o raycast de calor atravessa sem parar (não são "alvo").
+function calorAtravessa(tipo) {
+    return tipo === "minecraft:air" ||
+        tipo === "minecraft:water" ||
+        tipo === "minecraft:flowing_water" ||
+        tipo === "minecraft:light_block" ||
+        tipo === "minecraft:snow_layer";
+}
+
+// Raycast de fogo: partículas de fogo ao longo da direção do olhar até
+// 30 blocos. TUDO que estiver no caminho pega fogo de verdade: qualquer
+// entidade (mob hostil, passivo ou outro jogador) fica em chamas por 8s
 // com dano, e o bloco atingido é incendiado na face do impacto.
+// Sem explosão: só chama + partículas de fogo.
 function ataqueCalorRaycast(player) {
     try {
         const dim = player.dimension;
         const view = player.getViewDirection();
         const olho = { x: player.location.x, y: player.location.y + 1.6, z: player.location.z };
         let anterior = { x: olho.x, y: olho.y, z: olho.z };
-        for (let d = 1; d <= 20; d++) {
+        for (let d = 1; d <= 30; d++) {
             const p = { x: olho.x + view.x * d, y: olho.y + view.y * d, z: olho.z + view.z * d };
             try { dim.spawnParticle("minecraft:basic_flame_particle", p); } catch (e) {}
+            // Entidade primeiro: um mob na frente de uma parede pega fogo
+            // antes do raio parar na parede. QUALQUER entidade no caminho
+            // pega fogo — não só mob hostil (nunca quem atirou).
             try {
-                const bloco = dim.getBlock({ x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) });
-                if (bloco && bloco.typeId !== "minecraft:air" && bloco.typeId !== "minecraft:water" && bloco.typeId !== "minecraft:flowing_water") {
-                    try { dim.spawnParticle("minecraft:huge_explosion_emitter", p); } catch (e) {}
-                    // Incendeia o ponto de impacto: fogo na célula de ar de onde
-                    // o olhar veio (a face atingida) e no ar acima do bloco.
-                    acenderFogo(dim, anterior);
-                    acenderFogo(dim, { x: Math.floor(p.x), y: Math.floor(p.y) + 1, z: Math.floor(p.z) });
-                    break;
-                }
-            } catch (e) {}
-            try {
-                // QUALQUER entidade no caminho pega fogo — não só mob hostil:
-                // mobs passivos e outros jogadores também (nunca quem atirou).
-                const alvos = dim.getEntities({ location: p, maxDistance: 2 });
+                const alvos = dim.getEntities({ location: p, maxDistance: 1.5 });
                 let atingiu = false;
                 for (const alvo of alvos) {
                     if (!alvo.isValid() || alvo.id === player.id) continue;
-                    if (alvo.typeId === "minecraft:small_fireball") continue;
+                    if (alvo.typeId === "minecraft:item") continue;
                     try { alvo.setOnFire(8); } catch (e) {}
                     try { alvo.applyDamage(6, { cause: "fire" }); } catch (e) {}
                     atingiu = true;
                 }
-                if (atingiu) break;
+                if (atingiu) return;
+            } catch (e) {}
+            // Bloco sólido: incendeia a face atingida (a célula de ar de
+            // onde o olhar veio) e o ar acima do bloco. Só acende onde
+            // já há ar — nenhum bloco sólido é substituído.
+            try {
+                const bloco = dim.getBlock({ x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) });
+                if (bloco && !calorAtravessa(bloco.typeId)) {
+                    acenderFogo(dim, anterior);
+                    acenderFogo(dim, { x: Math.floor(p.x), y: Math.floor(p.y) + 1, z: Math.floor(p.z) });
+                    return;
+                }
             } catch (e) {}
             anterior = p;
         }
@@ -357,173 +371,75 @@ function acenderFogo(dim, pos) {
     } catch (e) { return false; }
 }
 
-// Bolas de fogo da Visão de Calor em voo (id -> {x,y,z, dir, dim, donoId, tick}).
-// A small_fireball some ao impactar; o vigia abaixo incendeia o ponto do
-// impacto — é o que garante que TUDO que o olhar atinge pegue fogo, e não
-// só o que o raycast de fallback alcança.
-const bolasFogoCalor = new Map();
-
-// Incendeia o ponto onde uma bola de fogo impactou: varre até 6 blocos à
-// frente da última posição conhecida (a bola anda ~2,5 blocos/tick e pode
-// sumir entre duas checagens) e acende fogo no primeiro bloco ou entidade.
-function incendiarPontoCalor(dim, bola) {
-    const dir = bola.dir;
-    let prev = { x: bola.x, y: bola.y, z: bola.z };
-    let ponto = prev;
-    for (let s = 0; s <= 6; s++) {
-        const p = { x: bola.x + dir.x * s, y: bola.y + dir.y * s, z: bola.z + dir.z * s };
-        ponto = p;
-        try {
-            const bloco = dim.getBlock({ x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) });
-            if (bloco && bloco.typeId !== "minecraft:air" && bloco.typeId !== "minecraft:water" && bloco.typeId !== "minecraft:flowing_water") {
-                acenderFogo(dim, prev);
-                acenderFogo(dim, { x: Math.floor(p.x), y: Math.floor(p.y) + 1, z: Math.floor(p.z) });
-                break;
-            }
-        } catch (e) {}
-        try {
-            const alvos = dim.getEntities({ location: p, maxDistance: 1.5 });
-            let atingiu = false;
-            for (const alvo of alvos) {
-                if (!alvo.isValid() || alvo.id === bola.donoId) continue;
-                if (alvo.typeId === "minecraft:small_fireball") continue;
-                try { alvo.setOnFire(8); } catch (e) {}
-                try { alvo.applyDamage(6, { cause: "fire" }); } catch (e) {}
-                atingiu = true;
-            }
-            if (atingiu) break;
-        } catch (e) {}
-        prev = p;
-    }
-    try { dim.spawnParticle("minecraft:huge_explosion_emitter", ponto); } catch (e) {}
-}
-
-// Vigia das bolas de fogo: roda a cada 2 ticks. Se a bola sumiu (impacto),
-// incendeia a última posição conhecida; se ainda voa, atualiza a posição e
-// incendeia na hora o que ela tocar.
-system.runInterval(() => {
-    if (bolasFogoCalor.size === 0) return;
-    for (const [id, bola] of bolasFogoCalor) {
-        try {
-            const dim = world.getDimension(bola.dim);
-            // Acha a bola por proximidade da última posição conhecida (ela
-            // anda ~5 blocos entre duas checagens de 2 ticks). Se não houver
-            // nenhuma bola de fogo por perto, ela impactou e sumiu.
-            let entidade = null;
-            try {
-                const candidatas = dim.getEntities({ location: bola, maxDistance: 8, type: "minecraft:small_fireball" });
-                let menor = 99;
-                for (const cand of candidatas) {
-                    if (!cand.isValid()) continue;
-                    const dd = Math.abs(cand.location.x - bola.x) + Math.abs(cand.location.y - bola.y) + Math.abs(cand.location.z - bola.z);
-                    if (dd < menor) { menor = dd; entidade = cand; }
-                }
-            } catch (e) {}
-            if (!entidade || !entidade.isValid()) {
-                incendiarPontoCalor(dim, bola);
-                bolasFogoCalor.delete(id);
-                continue;
-            }
-            bola.x = entidade.location.x;
-            bola.y = entidade.location.y;
-            bola.z = entidade.location.z;
-            const perto = dim.getEntities({ location: bola, maxDistance: 1.5 });
-            let tocou = false;
-            for (const alvo of perto) {
-                if (!alvo.isValid() || alvo.id === bola.donoId) continue;
-                if (alvo.typeId === "minecraft:small_fireball") continue;
-                try { alvo.setOnFire(8); } catch (e) {}
-                try { alvo.applyDamage(6, { cause: "fire" }); } catch (e) {}
-                tocou = true;
-            }
-            if (tocou) {
-                incendiarPontoCalor(dim, bola);
-                try { entidade.remove(); } catch (e) {}
-                bolasFogoCalor.delete(id);
-                continue;
-            }
-            if (system.currentTick - bola.tick > 40) bolasFogoCalor.delete(id);
-        } catch (e) { reportarErro("superman:calor_bola", e); bolasFogoCalor.delete(id); }
-    }
-}, 2);
-
-// Visão de Calor: dispara small_fireball (NÃO a fireball do ghast, que não
-// é summonable). A bola é registrada no vigia, que incendeia o impacto.
-// Se o spawn falhar, usa o raycast — sem spammar erro no chat.
-function lancarCalorSuperman(player) {
-    try {
-        const view = player.getViewDirection();
-        const olho = { x: player.location.x, y: player.location.y + 1.6, z: player.location.z };
-        const origem = { x: olho.x + view.x, y: olho.y + view.y, z: olho.z + view.z };
-        const projetil = player.dimension.spawnEntity("minecraft:small_fireball", origem);
-        bolasFogoCalor.set(projetil.id, {
-            x: origem.x, y: origem.y, z: origem.z,
-            dir: { x: view.x, y: view.y, z: view.z },
-            dim: player.dimension.id, donoId: player.id, tick: system.currentTick
-        });
-        try { projetil.applyImpulse({ x: view.x * 2.5, y: view.y * 2.5, z: view.z * 2.5 }); } catch (e) {}
-        try { player.runCommandAsync("playsound item.firecharge.use @s ~ ~ ~ 1 1"); } catch (e) {}
-        return true;
-    } catch (e) {
-        // Falha silenciosa do spawn -> raycast. O erro antigo ("fireball is
-        // not summonable") NÃO vai mais para o chat.
-        ataqueCalorRaycast(player);
-        return false;
-    }
-}
-
-// Visão de Calor AUTOMÁTICA: dispara sozinha assim que o jogador SEGURAR o
-// item (não precisa clicar/usar). 1 disparo por segundo, só com poderes ativos.
+// Visão de Calor AUTOMÁTICA: incendeia sozinha por raycast assim que o
+// jogador SEGURAR o item (não precisa clicar/usar). 1 disparo por
+// segundo, só com poderes ativos. Funciona voando, no chão ou parado.
 // Chamada pelo loop de vigilância (roda a cada 10 ticks).
 function calorAutomatico(player) {
     const tick = system.currentTick;
     const ultimo = cooldownCalor.get(player.id) ?? -100;
     if (tick - ultimo < 20) return; // 20 ticks = 1s
     cooldownCalor.set(player.id, tick);
-    lancarCalorSuperman(player);
+    try { player.runCommandAsync("playsound item.firecharge.use @s ~ ~ ~ 1 1"); } catch (e) {}
+    ataqueCalorRaycast(player);
 }
 
-// Cobre uma coluna (x, z) com neve de tempestade: procura o chão descendo de
-// yTopo até 8 blocos abaixo. Se o topo for água superficial, congela em gelo;
-// se for bloco sólido com ar acima, coloca uma camada de neve. Retorna true
-// se fez algo. Nunca substitui bloco sólido, construção ou bloco de luz do
-// domo — e nunca coloca neve onde o jogador está pisando (o chamador pula
-// as colunas dos pés do jogador).
-function cobrirChaoNevasca(dim, cx, cz, yTopo) {
+// Cobre uma coluna (x, z) com neve de tempestade. A superfície do chão é
+// procurada descendo de yAncoragem (um ponto ACIMA do ponto mirado, em
+// geral os olhos do jogador ou o ponto do olhar + 2) até 45 blocos
+// abaixo — por isso funciona também voando alto e mirando para baixo:
+// a varredura desce até o chão lá embaixo, onde o olhar está apontando,
+// e a neve cai lá, não nos pés do jogador no ar. Se o topo for água
+// superficial, congela em gelo; se for bloco sólido com ar acima, coloca
+// uma camada de neve. Retorna true se fez algo. Nunca substitui bloco
+// sólido, construção ou bloco de luz do domo — e nunca coloca neve na
+// célula dos pés/cabeça do próprio jogador.
+function cobrirChaoNevasca(dim, cx, cz, yAncoragem, player) {
     try {
-        for (let y = yTopo; y >= yTopo - 8; y--) {
+        const px = Math.floor(player.location.x);
+        const py = Math.floor(player.location.y);
+        const pz = Math.floor(player.location.z);
+        for (let y = yAncoragem; y >= yAncoragem - 45; y--) {
             const bloco = dim.getBlock({ x: cx, y, z: cz });
             if (!bloco) return false;
             if (bloco.typeId === "minecraft:air" || bloco.typeId === "minecraft:light_block") continue;
+            if (bloco.typeId === "minecraft:snow_layer") return false; // já coberto
             if (bloco.typeId === "minecraft:water" || bloco.typeId === "minecraft:flowing_water") {
                 dim.runCommandAsync(`setblock ${cx} ${y} ${cz} ice`);
                 return true;
             }
+            // Bloco sólido: a neve vai na célula acima dele, só se for ar.
             const acima = dim.getBlock({ x: cx, y: y + 1, z: cz });
-            if (acima && acima.typeId === "minecraft:air") {
-                dim.runCommandAsync(`setblock ${cx} ${y + 1} ${cz} snow_layer`);
-                return true;
-            }
-            return false;
+            if (!acima || acima.typeId !== "minecraft:air") return false;
+            // Nunca cobre os pés/cabeça do jogador.
+            if (cx === px && cz === pz && (y + 1 === py || y + 1 === py + 1)) return false;
+            dim.runCommandAsync(`setblock ${cx} ${y + 1} ${cz} snow_layer`);
+            return true;
         }
     } catch (e) {}
     return false;
 }
 
-// Sopro Congelante CONTÍNUO — agora uma NEVASCA: enquanto segurar o item, a
-// cada 10 ticks espalha uma nuvem densa de flocos em cone na frente do
-// jogador (alcance ~12 blocos), congela QUALQUER criatura no cone (slowness
-// por 100 ticks + dano) e deixa o chão coberto de neve como depois de uma
-// tempestade — a neve persiste depois do sopro. Água superficial atingida
-// pelo cone congela em gelo.
+// Sopro Congelante CONTÍNUO — uma NEVASCA NA DIREÇÃO DO OLHAR: enquanto
+// segurar o item, a cada 10 ticks espalha uma nuvem densa de flocos em
+// cone PROJETADO A PARTIR DOS OLHOS ao longo da direção do olhar
+// (alcance ~15 blocos, com a direção vertical do olhar incluída —
+// mirando para baixo, o cone desce; mirando para cima, sobe), congela
+// QUALQUER criatura no cone à frente (slowness por 100 ticks + dano) e
+// deixa o chão SOB O CONE, lá onde o olhar aponta, coberto de neve como
+// depois de uma tempestade — a neve persiste depois do sopro. Água
+// superficial atingida pelo cone congela em gelo. Nada disso acontece
+// nos pés do jogador: o cone e a neve começam a 2 blocos dos olhos e
+// seguem o olhar.
 // Chamada pelo loop de vigilância (roda a cada 10 ticks).
 function soproCongelanteContinuo(player) {
     try {
         const dim = player.dimension;
         const view = player.getViewDirection();
         const olho = { x: player.location.x, y: player.location.y + 1.6, z: player.location.z };
-        // Nevasca: 3 flocos por passo, cone abrindo conforme se afasta.
-        for (let d = 1; d <= 12; d++) {
+        // Nevasca: 3 flocos por passo ao longo do olhar (com a componente
+        // vertical do olhar), cone abrindo conforme se afasta. Até 15 blocos.
+        for (let d = 1; d <= 15; d++) {
             const espalhar = 0.3 + d * 0.18;
             for (let i = 0; i < 3; i++) {
                 const p = {
@@ -534,45 +450,53 @@ function soproCongelanteContinuo(player) {
                 try { dim.spawnParticle("minecraft:snowflake_particle", p); } catch (e) {}
             }
         }
-        // Flocos caindo de cima sobre a área do cone (neve de tempestade).
+        // Flocos caindo de cima sobre a área do cone — caem SOBRE o ponto
+        // do olhar a cada distância, não sobre os pés do jogador.
         for (let i = 0; i < 10; i++) {
-            const d = 2 + Math.random() * 9;
+            const d = 2 + Math.random() * 12;
+            const centro = { x: olho.x + view.x * d, y: olho.y + view.y * d, z: olho.z + view.z * d };
             const p = {
-                x: olho.x + view.x * d + (Math.random() - 0.5) * 4,
-                y: olho.y + 2 + Math.random() * 2,
-                z: olho.z + view.z * d + (Math.random() - 0.5) * 4
+                x: centro.x + (Math.random() - 0.5) * 4,
+                y: centro.y + 1 + Math.random() * 2,
+                z: centro.z + (Math.random() - 0.5) * 4
             };
             try { dim.spawnParticle("minecraft:snowflake_particle", p); } catch (e) {}
         }
-        // Neve no chão + água congelada: varre as colunas do cone. Máx. 12
-        // colunas por chamada (a cada 10 ticks) para não pesar — segurando
-        // o sopro por alguns segundos, a tempestade cobre o chão à frente.
+        // Neve no chão + água congelada: varre as colunas do cone, com o
+        // centro de cada coluna calculado NO PONTO 3D DO OLHAR (olhos +
+        // direção * distância, incluindo a altura). Máx. 12 colunas por
+        // chamada (a cada 10 ticks) para não pesar — segurando o sopro
+        // por alguns segundos, a tempestade cobre o chão à frente, onde
+        // o jogador está mirando. A superfície é achada descendo do ponto
+        // mirado, então voando alto e mirando para baixo a neve cobre o
+        // chão lá embaixo, e nunca os pés do jogador no ar.
         let colocadas = 0;
         const colunas = new Set();
-        for (let d = 2; d <= 11 && colocadas < 12; d += 2) {
+        for (let d = 2; d <= 15 && colocadas < 12; d += 2) {
+            const centro = { x: olho.x + view.x * d, y: olho.y + view.y * d, z: olho.z + view.z * d };
+            const yAncoragem = Math.floor(Math.max(olho.y, centro.y)) + 2;
             for (const [ox, oz] of [[0, 0], [-1, 0], [1, 0], [0, -1], [0, 1]]) {
                 if (colocadas >= 12) break;
-                const cx = Math.floor(olho.x + view.x * d) + ox;
-                const cz = Math.floor(olho.z + view.z * d) + oz;
+                const cx = Math.floor(centro.x) + ox;
+                const cz = Math.floor(centro.z) + oz;
                 const chave = cx + "," + cz;
                 if (colunas.has(chave)) continue;
                 colunas.add(chave);
-                // Não cobre os próprios pés do jogador.
-                if (Math.abs(cx + 0.5 - player.location.x) < 1.5 && Math.abs(cz + 0.5 - player.location.z) < 1.5) continue;
-                if (cobrirChaoNevasca(dim, cx, cz, Math.floor(olho.y))) colocadas++;
+                if (cobrirChaoNevasca(dim, cx, cz, yAncoragem, player)) colocadas++;
             }
         }
-        // Congela QUALQUER criatura no cone (hostil ou passiva, nunca jogadores):
-        // direção parecida com o olhar (produto escalar > 0.7) e distância < 12.
-        const mobs = dim.getEntities({ location: player.location, maxDistance: 12 });
+        // Congela QUALQUER criatura no cone à frente (hostil ou passiva,
+        // nunca jogadores): direção parecida com o olhar (produto escalar
+        // > 0.7) e distância < 15 a partir do jogador.
+        const mobs = dim.getEntities({ location: player.location, maxDistance: 15 });
         for (const mob of mobs) {
             if (!mob.isValid() || mob.id === player.id) continue;
-            if (mob.typeId === "minecraft:player" || mob.typeId === "minecraft:item" || mob.typeId === "minecraft:small_fireball") continue;
+            if (mob.typeId === "minecraft:player" || mob.typeId === "minecraft:item") continue;
             const dx = mob.location.x - player.location.x;
             const dy = (mob.location.y + 1) - (player.location.y + 1.6);
             const dz = mob.location.z - player.location.z;
             const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-            if (dist < 1 || dist > 12) continue;
+            if (dist < 1 || dist > 15) continue;
             const dot = (dx * view.x + dy * view.y + dz * view.z) / dist;
             if (dot < 0.7) continue;
             try { mob.addEffect("minecraft:slowness", 100, { amplifier: 2 }); } catch (e) {}
