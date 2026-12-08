@@ -981,9 +981,16 @@ system.run(() => {
 //   liga/desliga por horário para não complicar com reload de mundo.
 // - Só é colocado onde já há AR, nunca substitui bloco sólido, planta,
 //   tocha ou construção do jogador.
-// - Altura: em cada coluna procura o CHÃO (primeiro ar acima de um bloco
-//   sólido, de domo.y-12 até domo.y+6), então a luz fica rente ao chão
-//   onde o jogador anda, mesmo em vale ou morro, e não flutuando alto.
+// - Altura: em cada coluna procura o CHÃO descendo do TOPO da esfera do
+//   domo até a base dela, então a luz fica rente ao chão real onde o
+//   jogador anda, qualquer que seja a altura dele — vale profundo,
+//   encosta íngreme ou montanha alta. (O bug anterior procurava o chão
+//   só de domo.y-12 até domo.y+6: colunas de montanha acima disso eram
+//   puladas e ficavam escuras à noite, principalmente com o bloco do
+//   domo no pé da montanha.)
+// - Grade adensada de 6 para 4 blocos: em terreno íngreme o relevo
+//   bloqueia a luz, então colunas mais próximas cobrem cada terraço
+//   da encosta; a colocação continua em lotes de 25 por passada.
 // - As posições ficam salvas em domo.luzes (persistidas junto com os
 //   domos) para a limpeza completa quando o domo for removido — e só são
 //   registradas DEPOIS de confirmar que a luz está no mundo (o bug da
@@ -994,11 +1001,10 @@ system.run(() => {
 //   "light[block_light_level=15]" — ver o comentário do utilitário.
 // - Auto-reparo: ao carregar o mundo os domos são re-iluminados, e o loop
 //   do domo reagenda a grade se um domo ficar sem nenhuma luz registrada.
-const PASSO_GRADE_LUZ = 6;      // espaçamento da grade (blocos)
+const PASSO_GRADE_LUZ = 4;      // espaçamento da grade (blocos) — adensado de 6 para 4
 const RAIO_GRADE_LUZ = 60;      // grade cobre até 60 blocos do centro (raio do domo: 64)
+const RAIO_DOMO_LUZ = 64;       // raio da esfera do domo: a busca do chão vai do topo à base da esfera
 const LOTE_LUZ_POR_PASSADA = 25;
-const ALTURA_LUZ_MIN = -12;     // procura o chão a partir de domo.y - 12 para cima
-const ALTURA_LUZ_MAX = 6;       // ... até domo.y + 6
 
 // Filas de trabalho (processadas em lotes pelo loop do domo).
 // Colocar: { dim, x, z, domoChave, tentativas } — o Y é resolvido na hora (primeiro ar).
@@ -1018,34 +1024,50 @@ function colunasGradeLuzDomo(domo) {
     return colunas;
 }
 
-// Encontra onde a luz deve ficar numa coluna: o primeiro ar ACIMA do chão
-// (bloco sólido mais baixo entre domo.y-12 e domo.y+6). Assim a luz fica
-// rente ao chão onde o jogador anda, mesmo em vale ou morro.
+// Encontra onde a luz deve ficar numa coluna: a SUPERFÍCIE MAIS ALTA
+// dentro da esfera do domo, descendo do topo da esfera até a base dela.
+// Assim a luz fica rente ao chão real onde o jogador anda, qualquer que
+// seja a altura dele — vale profundo, encosta íngreme ou montanha cujo
+// topo está bem acima do bloco do domo (o bug anterior: a busca só ia
+// de domo.y-12 até domo.y+6, então colunas de montanha alta eram
+// puladas e ficavam escuras à noite).
 // Retorna { alvoY, jaExiste } ou { chunkDescarregado: true } ou null
-// (coluna sem chão na faixa — pula, as colunas vizinhas cobrem).
+// (coluna toda sólida dentro da esfera — sem ar onde pôr a luz).
 function encontrarChaoLuz(dim, domo, x, z) {
-    const yIni = Math.max(domo.y + ALTURA_LUZ_MIN, -60);
-    for (let y = yIni; y <= domo.y + ALTURA_LUZ_MAX; y++) {
+    const dx = x - domo.x;
+    const dz = z - domo.z;
+    const distHorizSq = dx * dx + dz * dz;
+    if (distHorizSq > RAIO_DOMO_LUZ * RAIO_DOMO_LUZ) return null;
+    // Meia-altura da esfera do domo nesta coluna: o topo e a base da
+    // esfera variam com a distância horizontal ao centro.
+    const meiaAltura = Math.floor(Math.sqrt(Math.max(0, RAIO_DOMO_LUZ * RAIO_DOMO_LUZ - distHorizSq)));
+    const yTopo = Math.min(domo.y + meiaAltura, 320);
+    const yBase = Math.max(domo.y - meiaAltura, -60);
+    // Desce do topo da esfera: o primeiro ar sobre chão sólido é a
+    // superfície mais alta da coluna. Usa 1 getBlock por altura,
+    // guardando o bloco da altura anterior (blocoAcima).
+    let blocoAcima = null; // bloco em y+1 (null na primeira iteração)
+    for (let y = yTopo; y >= yBase; y--) {
         const bloco = dim.getBlock({ x, y, z });
         if (!bloco) return { chunkDescarregado: true };
         if (bloco.typeId === "minecraft:light_block") {
+            // Luz já colocada aqui (reload de mundo): só registra de novo.
             return { alvoY: y, jaExiste: true };
         }
-        if (bloco.typeId !== "minecraft:air") continue; // sólido: continua subindo
-        const abaixo = dim.getBlock({ x, y: y - 1, z });
-        if (!abaixo) return { chunkDescarregado: true };
-        if (abaixo.typeId !== "minecraft:air" &&
-            abaixo.typeId !== "minecraft:light_block" &&
-            abaixo.typeId !== "minecraft:snow_layer") {
-            return { alvoY: y, jaExiste: false }; // ar sobre chão sólido: é aqui
+        if (blocoAcima) {
+            const acimaEhAr = blocoAcima.typeId === "minecraft:air" ||
+                blocoAcima.typeId === "minecraft:light_block";
+            if (acimaEhAr && bloco.typeId !== "minecraft:air" &&
+                bloco.typeId !== "minecraft:light_block") {
+                // Ar sobre chão sólido (terra, pedra, neve, folhas etc.):
+                // a luz fica nesse ar, rente ao chão.
+                return { alvoY: y + 1, jaExiste: blocoAcima.typeId === "minecraft:light_block" };
+            }
         }
-        // Ar sobre ar (vale vazio): continua subindo à procura do chão.
+        blocoAcima = bloco;
     }
-    // Sem chão na faixa (vale profundo): fallback no ar em domo.y+1, como antes.
-    const fallback = dim.getBlock({ x, y: domo.y + 1, z });
-    if (!fallback) return { chunkDescarregado: true };
-    if (fallback.typeId === "minecraft:light_block") return { alvoY: domo.y + 1, jaExiste: true };
-    if (fallback.typeId === "minecraft:air") return { alvoY: domo.y + 1, jaExiste: false };
+    // Coluna toda sólida dentro da esfera (dentro de um morro): sem ar
+    // onde pôr a luz — pula; as colunas vizinhas (grade de 4) cobrem.
     return null;
 }
 
