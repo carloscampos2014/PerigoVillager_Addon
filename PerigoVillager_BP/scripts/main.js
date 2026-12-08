@@ -1,4 +1,4 @@
-import { world, system, EquipmentSlot, GameMode, ItemStack } from "@minecraft/server";
+import { world, system, EquipmentSlot, GameMode, ItemStack, BlockPermutation } from "@minecraft/server";
 import { ActionFormData, ModalFormData } from "@minecraft/server-ui";
 
 // Controla erros já reportados para não spammar o chat
@@ -84,16 +84,58 @@ function reportarErro(contexto, erro) {
 }
 
 // ==========================================
+// UTILITÁRIO: Coloca/remove bloco de luz invisível nível 15 pela API.
+// POR QUE NÃO VIA COMANDO: o código antigo usava
+//   setblock x y z light[block_light_level=15] replace air
+// que é sintaxe JAVA — no Bedrock o bloco se chama minecraft:light_block e
+// o estado teria que ser ["block_light_level"=15]. O comando falhava em
+// silêncio (runCommandAsync sem await/checagem) e NENHUMA luz era colocada,
+// mas o código registrava a luz como colocada. Por isso o domo nunca
+// iluminava à noite, mesmo com a release "com iluminação" instalada.
+// Pela API (BlockPermutation.resolve + setPermutation) não há comando para
+// falhar, e a função CONFERE o bloco depois de colocar. Só coloca onde há
+// ar; retorna true só se o bloco de luz estiver realmente lá.
+// ==========================================
+function colocarLuzInvisivel(dimension, x, y, z) {
+    try {
+        const bloco = dimension.getBlock({ x, y, z });
+        if (!bloco) return false; // chunk descarregado
+        if (bloco.typeId === "minecraft:light_block") return true;
+        if (bloco.typeId !== "minecraft:air") return false;
+        let perm;
+        try {
+            perm = BlockPermutation.resolve("minecraft:light_block", { block_light_level: 15 });
+        } catch (e) {
+            // Estado com outro nome nesta versão: usa o padrão do bloco.
+            perm = BlockPermutation.resolve("minecraft:light_block");
+        }
+        bloco.setPermutation(perm);
+        const depois = dimension.getBlock({ x, y, z });
+        return !!depois && depois.typeId === "minecraft:light_block";
+    } catch (e) { reportarErro("luz:colocar", e); return false; }
+}
+
+function removerLuzInvisivel(dimension, x, y, z) {
+    try {
+        const bloco = dimension.getBlock({ x, y, z });
+        if (!bloco) return false; // chunk descarregado
+        if (bloco.typeId !== "minecraft:light_block") return true;
+        bloco.setType("minecraft:air");
+        return true;
+    } catch (e) { reportarErro("luz:remover", e); return false; }
+}
+
+// ==========================================
 // UTILITÁRIO: Flash de luz na posição do monstro
-// Coloca um bloco light[level=15] por 2 ticks e remove
+// Coloca um bloco de luz invisível nível 15 por 2 ticks e remove
 // ==========================================
 function flashLuz(dimension, pos) {
     const x = Math.floor(pos.x);
     const y = Math.floor(pos.y);
     const z = Math.floor(pos.z);
-    dimension.runCommandAsync(`setblock ${x} ${y} ${z} light[block_light_level=15] replace air`);
+    if (!colocarLuzInvisivel(dimension, x, y, z)) return;
     system.runTimeout(() => {
-        dimension.runCommandAsync(`setblock ${x} ${y} ${z} air`);
+        removerLuzInvisivel(dimension, x, y, z);
     }, 2);
 }
 
@@ -914,11 +956,14 @@ system.run(() => {
             for (const domo of lista) {
                 const chave = getChaveDomo(domo.dim, domo.x, domo.y, domo.z);
                 domosProtecao.set(chave, domo);
-                // Domo criado antes desta função existir: ilumina agora.
-                // Se já tem luzes registradas, elas já estão no mundo.
-                if (!domo.luzes || domo.luzes.length === 0) {
-                    agendarLuzesDomo(chave, domo);
-                }
+                // SEMPRE re-verifica ao carregar o mundo: a versão antiga
+                // registrava luzes como colocadas mesmo quando o comando
+                // falhava, então "luzes" não vazio NÃO prova que há luz no
+                // mundo. Zera o registro e reagenda a grade inteira — a
+                // colocação encontra as luzes que já existem e só as
+                // registra de novo, sem duplicar.
+                domo.luzes = [];
+                agendarLuzesDomo(chave, domo);
             }
         }
     } catch (e) { reportarErro("carregar_domos", e); }
@@ -934,19 +979,25 @@ system.run(() => {
 // - Os blocos de luz ficam SEMPRE enquanto o domo existir (de dia eles
 //   são invisíveis e não mudam nada; à noite iluminam a área). Não há
 //   liga/desliga por horário para não complicar com reload de mundo.
-// - Só é colocado onde já há AR (o comando setblock usa "replace air"),
-//   nunca substitui bloco sólido, planta, tocha ou construção do jogador.
-// - Altura: procura o primeiro ar de domo.y+1 até domo.y+6 em cada coluna
-//   da grade, para acompanhar terrenos com pequenas subidas; em vales a
-//   luz fica flutuando 1-2 blocos acima do chão e ilumina do mesmo jeito.
+// - Só é colocado onde já há AR, nunca substitui bloco sólido, planta,
+//   tocha ou construção do jogador.
+// - Altura: em cada coluna procura o CHÃO (primeiro ar acima de um bloco
+//   sólido, de domo.y-12 até domo.y+6), então a luz fica rente ao chão
+//   onde o jogador anda, mesmo em vale ou morro, e não flutuando alto.
 // - As posições ficam salvas em domo.luzes (persistidas junto com os
-//   domos) para a limpeza completa quando o domo for removido.
+//   domos) para a limpeza completa quando o domo for removido — e só são
+//   registradas DEPOIS de confirmar que a luz está no mundo (o bug da
+//   versão antiga: o comando falhava e a luz era registrada mesmo assim).
 // - Sem lag: a colocação/remoção é feita em lotes de 25 por passada do
 //   loop do domo (que roda a cada 2 ticks), nunca o domo inteiro de uma vez.
+// - Colocação pela API (colocarLuzInvisivel), nunca pelo comando
+//   "light[block_light_level=15]" — ver o comentário do utilitário.
+// - Auto-reparo: ao carregar o mundo os domos são re-iluminados, e o loop
+//   do domo reagenda a grade se um domo ficar sem nenhuma luz registrada.
 const PASSO_GRADE_LUZ = 6;      // espaçamento da grade (blocos)
 const RAIO_GRADE_LUZ = 60;      // grade cobre até 60 blocos do centro (raio do domo: 64)
 const LOTE_LUZ_POR_PASSADA = 25;
-const ALTURA_LUZ_MIN = 1;       // procura ar a partir de domo.y + 1
+const ALTURA_LUZ_MIN = -12;     // procura o chão a partir de domo.y - 12 para cima
 const ALTURA_LUZ_MAX = 6;       // ... até domo.y + 6
 
 // Filas de trabalho (processadas em lotes pelo loop do domo).
@@ -965,6 +1016,37 @@ function colunasGradeLuzDomo(domo) {
         }
     }
     return colunas;
+}
+
+// Encontra onde a luz deve ficar numa coluna: o primeiro ar ACIMA do chão
+// (bloco sólido mais baixo entre domo.y-12 e domo.y+6). Assim a luz fica
+// rente ao chão onde o jogador anda, mesmo em vale ou morro.
+// Retorna { alvoY, jaExiste } ou { chunkDescarregado: true } ou null
+// (coluna sem chão na faixa — pula, as colunas vizinhas cobrem).
+function encontrarChaoLuz(dim, domo, x, z) {
+    const yIni = Math.max(domo.y + ALTURA_LUZ_MIN, -60);
+    for (let y = yIni; y <= domo.y + ALTURA_LUZ_MAX; y++) {
+        const bloco = dim.getBlock({ x, y, z });
+        if (!bloco) return { chunkDescarregado: true };
+        if (bloco.typeId === "minecraft:light_block") {
+            return { alvoY: y, jaExiste: true };
+        }
+        if (bloco.typeId !== "minecraft:air") continue; // sólido: continua subindo
+        const abaixo = dim.getBlock({ x, y: y - 1, z });
+        if (!abaixo) return { chunkDescarregado: true };
+        if (abaixo.typeId !== "minecraft:air" &&
+            abaixo.typeId !== "minecraft:light_block" &&
+            abaixo.typeId !== "minecraft:snow_layer") {
+            return { alvoY: y, jaExiste: false }; // ar sobre chão sólido: é aqui
+        }
+        // Ar sobre ar (vale vazio): continua subindo à procura do chão.
+    }
+    // Sem chão na faixa (vale profundo): fallback no ar em domo.y+1, como antes.
+    const fallback = dim.getBlock({ x, y: domo.y + 1, z });
+    if (!fallback) return { chunkDescarregado: true };
+    if (fallback.typeId === "minecraft:light_block") return { alvoY: domo.y + 1, jaExiste: true };
+    if (fallback.typeId === "minecraft:air") return { alvoY: domo.y + 1, jaExiste: false };
+    return null;
 }
 
 // Agenda a iluminação de um domo recém-criado (colocação em lotes).
@@ -996,33 +1078,29 @@ function processarFilasLuzDomo() {
         if (!domo) continue; // domo removido antes de a luz ser colocada
         try {
             const dim = world.getDimension(item.dim);
-            // Procura o primeiro ar de domo.y+1 até domo.y+6 nesta coluna.
-            // Se já houver um bloco de luz nosso nessa faixa (ex.: reload
-            // do script), só registra a posição, sem colocar outro.
-            let alvoY = null;
-            let jaExiste = false;
-            let chunkDescarregado = false;
-            for (let dy = ALTURA_LUZ_MIN; dy <= ALTURA_LUZ_MAX; dy++) {
-                const bloco = dim.getBlock({ x: item.x, y: domo.y + dy, z: item.z });
-                if (!bloco) { chunkDescarregado = true; break; }
-                if (bloco.typeId === "minecraft:light_block") { alvoY = domo.y + dy; jaExiste = true; break; }
-                if (bloco.typeId === "minecraft:air") { alvoY = domo.y + dy; break; }
-            }
-            if (chunkDescarregado) {
+            // Encontra o chão da coluna e onde a luz deve ficar (rente ao chão).
+            const achado = encontrarChaoLuz(dim, domo, item.x, item.z);
+            if (!achado) continue; // sem chão na faixa: pula, as vizinhas cobrem
+            if (achado.chunkDescarregado) {
                 // Chunk ainda descarregado (borda do domo longe do jogador):
                 // tenta de novo depois, com limite de tentativas.
                 item.tentativas = (item.tentativas || 0) + 1;
                 if (item.tentativas < 1800) filaLuzesColocar.push(item);
                 continue;
             }
-            if (alvoY === null) {
-                // Sem ar na coluna (morro alto): pula, as colunas vizinhas cobrem.
+            const alvoY = achado.alvoY;
+            // Só registra a luz DEPOIS de confirmar que ela está no mundo.
+            // (A versão antiga registrava sem conferir, e o comando falhava.)
+            const ok = achado.jaExiste || colocarLuzInvisivel(dim, item.x, alvoY, item.z);
+            if (!ok) {
+                item.tentativas = (item.tentativas || 0) + 1;
+                if (item.tentativas < 20) filaLuzesColocar.push(item);
                 continue;
             }
-            if (!jaExiste) {
-                dim.runCommandAsync(`setblock ${item.x} ${alvoY} ${item.z} light[block_light_level=15] replace air`);
+            if (!domo.luzes) domo.luzes = [];
+            if (!domo.luzes.some((p) => p.x === item.x && p.y === alvoY && p.z === item.z)) {
+                domo.luzes.push({ x: item.x, y: alvoY, z: item.z });
             }
-            domo.luzes.push({ x: item.x, y: alvoY, z: item.z });
             colocouAlguma = true;
         } catch (e) { reportarErro("domo:luz_colocar", e); }
     }
@@ -1043,7 +1121,7 @@ function processarFilasLuzDomo() {
             }
             // Só apaga se ainda for bloco de luz (preserva construção do jogador).
             if (bloco.typeId === "minecraft:light_block") {
-                dim.runCommandAsync(`setblock ${item.x} ${item.y} ${item.z} air`);
+                removerLuzInvisivel(dim, item.x, item.y, item.z);
             }
         } catch (e) { reportarErro("domo:luz_remover", e); }
     }
@@ -1132,6 +1210,14 @@ system.runInterval(() => {
                 domosProtecao.delete(chave);
                 salvarDomosPersistidos();
                 continue;
+            }
+
+            // Auto-reparo da iluminação: se o domo ficou sem nenhuma luz
+            // registrada (ex.: fila descartada ou registro fantasma da
+            // versão antiga), reagenda a grade inteira.
+            if (contadorDomo % 600 === 0 && (!domo.luzes || domo.luzes.length === 0) &&
+                !filaLuzesColocar.some((it) => it.domoChave === chave)) {
+                agendarLuzesDomo(chave, domo);
             }
 
             // Partícula periódica no topo do bloco do domo e aura azulada
