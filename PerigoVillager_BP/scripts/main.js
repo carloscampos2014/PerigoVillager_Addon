@@ -989,130 +989,115 @@ system.run(() => {
             for (const domo of lista) {
                 const chave = getChaveDomo(domo.dim, domo.x, domo.y, domo.z);
                 domosProtecao.set(chave, domo);
-                // SEMPRE re-verifica ao carregar o mundo: a versão antiga
-                // registrava luzes como colocadas mesmo quando o comando
-                // falhava, então "luzes" não vazio NÃO prova que há luz no
-                // mundo. Zera o registro e reagenda a grade inteira — a
-                // colocação encontra as luzes que já existem e só as
-                // registra de novo, sem duplicar.
-                domo.luzes = [];
-                agendarLuzesDomo(chave, domo);
+                // A iluminação por blocos de luz foi REMOVIDA (ela
+                // impedia o nascimento de mobs e derretia a neve):
+                // ao carregar o mundo, agenda a REMOÇÃO de todas as
+                // luzes antigas registradas em domo.luzes.
+                // agendarRemocaoLuzesDomo usa a lista persistida e
+                // depois zera o registro.
+                agendarRemocaoLuzesDomo(domo);
             }
         }
     } catch (e) { reportarErro("carregar_domos", e); }
 });
 
 // ==========================================
-// 6A. ILUMINAÇÃO DO DOMO COM BLOCOS DE LUZ INVISÍVEIS
+// 6A. VISÃO NOTURNA DENTRO DO DOMO (SEM BLOCOS DE LUZ)
 // ==========================================
-// A área do domo (raio 64) fica iluminada no escuro como se fosse dia:
-// blocos minecraft:light_block nível 15, invisíveis, numa grade espaçada
-// de 6 blocos. Um bloco de luz nível 15 ilumina ~15 blocos ao redor,
-// então a grade de 6 blocos cobre toda a área com folga.
-// - Os blocos de luz ficam SEMPRE enquanto o domo existir (de dia eles
-//   são invisíveis e não mudam nada; à noite iluminam a área). Não há
-//   liga/desliga por horário para não complicar com reload de mundo.
-// - Só é colocado onde já há AR, nunca substitui bloco sólido, planta,
-//   tocha ou construção do jogador.
-// - Altura: em cada coluna procura o CHÃO descendo do TOPO da esfera do
-//   domo até a base dela, então a luz fica rente ao chão real onde o
-//   jogador anda, qualquer que seja a altura dele — vale profundo,
-//   encosta íngreme ou montanha alta. (O bug anterior procurava o chão
-//   só de domo.y-12 até domo.y+6: colunas de montanha acima disso eram
-//   puladas e ficavam escuras à noite, principalmente com o bloco do
-//   domo no pé da montanha.)
-// - Grade adensada de 6 para 4 blocos: em terreno íngreme o relevo
-//   bloqueia a luz, então colunas mais próximas cobrem cada terraço
-//   da encosta; a colocação continua em lotes de 25 por passada.
-// - As posições ficam salvas em domo.luzes (persistidas junto com os
-//   domos) para a limpeza completa quando o domo for removido — e só são
-//   registradas DEPOIS de confirmar que a luz está no mundo (o bug da
-//   versão antiga: o comando falhava e a luz era registrada mesmo assim).
-// - Sem lag: a colocação/remoção é feita em lotes de 25 por passada do
-//   loop do domo (que roda a cada 2 ticks), nunca o domo inteiro de uma vez.
-// - Colocação pela API (colocarLuzInvisivel), nunca pelo comando
-//   "light[block_light_level=15]" — ver o comentário do utilitário.
-// - Auto-reparo: ao carregar o mundo os domos são re-iluminados, e o loop
-//   do domo reagenda a grade se um domo ficar sem nenhuma luz registrada.
-const PASSO_GRADE_LUZ = 4;      // espaçamento da grade (blocos) — adensado de 6 para 4
-const RAIO_GRADE_LUZ = 60;      // grade cobre até 60 blocos do centro (raio do domo: 64)
-const RAIO_DOMO_LUZ = 64;       // raio da esfera do domo: a busca do chão vai do topo à base da esfera
-const LOTE_LUZ_POR_PASSADA = 25;
+// ANTES o domo era iluminado com blocos minecraft:light_block nível 15
+// numa grade. Isso foi REMOVIDO por dois motivos:
+// - Bloco de luz impede o nascimento de mobs: desde a 1.18, no
+//   Overworld mobs hostis só nascem com luz de bloco 0 — qualquer
+//   nível 1+ já bloqueia. O domo é uma farm (mobs nascem dentro dele,
+//   morrem e dropam itens), então a luz matava a farm.
+// - A luz forte derretia a neve do chão no bioma de neve, e deixava
+//   visível onde cada bloco de luz estava.
+// AGORA, em vez de luz de bloco, o domo dá VISÃO NOTURNA (efeito no
+// jogador) a quem estiver dentro do raio de 64 blocos e NÃO tiver os
+// poderes do Superman:
+// - É só visual: clareia a tela do jogador, mas NÃO muda a luz do
+//   mapa — os mobs continuam nascendo dentro do domo à noite, a neve
+//   não derrete, e caverna continua escura no mapa.
+// - Quem tem a tag "superman_ativo" NÃO recebe a visão do domo (a
+//   poção já dá visão noturna, amplifier 255, por 3 horas). Ao sair
+//   do domo, a visão noturna só é removida de quem NÃO é Superman —
+//   o efeito da poção nunca é tocado, então ninguém perde um poder
+//   do Superman ao sair do domo.
+// - Se um jogador SEM Superman beber a poção DENTRO do domo, a visão
+//   do domo deixa de ser dele: na próxima passada do loop ele sai do
+//   registro do domo sem que o efeito seja removido, e ao sair do
+//   domo continua com a visão da poção.
+// - Se os poderes do Superman acabarem DENTRO do domo, o loop volta
+//   a dar a visão do domo (o jogador volta a ser "não Superman").
+// As luzes antigas são removidas em lotes pela fila filaLuzesRemover
+// (ver agendarRemocaoLuzesDomo / processarFilasLuzDomo): ao carregar
+// o mundo, ao quebrar o bloco do domo, ou quando o loop detecta que
+// o bloco sumiu. Nenhuma luz nova é colocada.
+// Os utilitários colocarLuzInvisivel/removerLuzInvisivel continuam
+// existindo porque o flashLuz (efeito do raio da flecha/totem, 2 ticks)
+// ainda usa eles — o DOMO é que não usa mais.
+// ==========================================
+const RAIO_DOMO = 64;               // raio da esfera do domo
+const DURACAO_VISAO_DOMO = 400;     // 20s: duração da visão noturna do domo
+const RENOVAR_VISAO_DOMO = 100;     // renova quando faltam menos de 5s
+const LOTE_LUZ_POR_PASSADA = 25;    // remoção de luzes antigas, em lotes
 
-// Filas de trabalho (processadas em lotes pelo loop do domo).
-// Colocar: { dim, x, z, domoChave, tentativas } — o Y é resolvido na hora (primeiro ar).
-// Remover: { dim, x, y, z, tentativas }
-const filaLuzesColocar = [];
+// Fila de remoção das luzes antigas: { dim, x, y, z, tentativas }.
 const filaLuzesRemover = [];
 
-// Gera as colunas (x, z) da grade dentro do raio da luz do domo.
-function colunasGradeLuzDomo(domo) {
-    const colunas = [];
-    for (let dx = -RAIO_GRADE_LUZ; dx <= RAIO_GRADE_LUZ; dx += PASSO_GRADE_LUZ) {
-        for (let dz = -RAIO_GRADE_LUZ; dz <= RAIO_GRADE_LUZ; dz += PASSO_GRADE_LUZ) {
-            if (dx * dx + dz * dz > RAIO_GRADE_LUZ * RAIO_GRADE_LUZ) continue;
-            colunas.push({ x: domo.x + dx, z: domo.z + dz });
+// Jogadores com visão noturna DO DOMO (ids). Só entram aqui jogadores
+// sem superman_ativo — a visão da poção nunca é registrada aqui.
+const jogadoresComVisaoDomo = new Set();
+// Jogadores dentro de algum domo NESTA passada do loop do domo.
+const jogadoresDentroDeAlgumDomo = new Set();
+
+// Aplica/renova a visão noturna do domo num jogador dentro do domo.
+// NUNCA toca em quem tem superman_ativo (ele já tem a visão da poção).
+function aplicarVisaoNoturnaDomo(player) {
+    try {
+        if (!player.isValid()) return;
+        if (player.hasTag("superman_ativo")) {
+            // Já tem a visão noturna da poção: não aplica a do domo e
+            // tira o jogador do registro do domo SEM remover o efeito.
+            jogadoresComVisaoDomo.delete(player.id);
+            return;
         }
-    }
-    return colunas;
+        const efeito = player.getEffect("minecraft:night_vision");
+        if (efeito && efeito.duration >= DURACAO_VISAO_DOMO) {
+            // Visão noturna longa de outra fonte (ex.: poção de visão
+            // noturna que o próprio jogador bebeu): não reivindica
+            // o efeito — deixa ele como está e não registra no domo.
+            return;
+        }
+        // Renova só quando está acabando (ou não existe): não reescreve
+        // o efeito a cada 2 ticks.
+        if (!efeito || efeito.duration < RENOVAR_VISAO_DOMO) {
+            player.addEffect("minecraft:night_vision", DURACAO_VISAO_DOMO, { amplifier: 0 });
+        }
+        jogadoresComVisaoDomo.add(player.id);
+    } catch (e) { reportarErro("domo:visao_noturna", e); }
 }
 
-// Encontra onde a luz deve ficar numa coluna: a SUPERFÍCIE MAIS ALTA
-// dentro da esfera do domo, descendo do topo da esfera até a base dela.
-// Assim a luz fica rente ao chão real onde o jogador anda, qualquer que
-// seja a altura dele — vale profundo, encosta íngreme ou montanha cujo
-// topo está bem acima do bloco do domo (o bug anterior: a busca só ia
-// de domo.y-12 até domo.y+6, então colunas de montanha alta eram
-// puladas e ficavam escuras à noite).
-// Retorna { alvoY, jaExiste } ou { chunkDescarregado: true } ou null
-// (coluna toda sólida dentro da esfera — sem ar onde pôr a luz).
-function encontrarChaoLuz(dim, domo, x, z) {
-    const dx = x - domo.x;
-    const dz = z - domo.z;
-    const distHorizSq = dx * dx + dz * dz;
-    if (distHorizSq > RAIO_DOMO_LUZ * RAIO_DOMO_LUZ) return null;
-    // Meia-altura da esfera do domo nesta coluna: o topo e a base da
-    // esfera variam com a distância horizontal ao centro.
-    const meiaAltura = Math.floor(Math.sqrt(Math.max(0, RAIO_DOMO_LUZ * RAIO_DOMO_LUZ - distHorizSq)));
-    const yTopo = Math.min(domo.y + meiaAltura, 320);
-    const yBase = Math.max(domo.y - meiaAltura, -60);
-    // Desce do topo da esfera: o primeiro ar sobre chão sólido é a
-    // superfície mais alta da coluna. Usa 1 getBlock por altura,
-    // guardando o bloco da altura anterior (blocoAcima).
-    let blocoAcima = null; // bloco em y+1 (null na primeira iteração)
-    for (let y = yTopo; y >= yBase; y--) {
-        const bloco = dim.getBlock({ x, y, z });
-        if (!bloco) return { chunkDescarregado: true };
-        if (bloco.typeId === "minecraft:light_block") {
-            // Luz já colocada aqui (reload de mundo): só registra de novo.
-            return { alvoY: y, jaExiste: true };
+// Tira a visão noturna do domo de quem saiu de todos os domos.
+// Chamado ao fim de cada passada do loop do domo, DEPOIS de marcar
+// quem está dentro. Só remove de quem NÃO é Superman: quem tem
+// superman_ativo sai do registro sem que o efeito seja removido.
+function atualizarVisaoNoturnaDomos() {
+    try {
+        for (const id of [...jogadoresComVisaoDomo]) {
+            const p = world.getPlayers().find((pl) => pl.id === id);
+            if (!p || !p.isValid()) { jogadoresComVisaoDomo.delete(id); continue; }
+            if (p.hasTag("superman_ativo")) { jogadoresComVisaoDomo.delete(id); continue; }
+            if (jogadoresDentroDeAlgumDomo.has(id)) continue;
+            // Saiu do domo e não é Superman: remove só a visão do domo.
+            try { p.removeEffect("minecraft:night_vision"); } catch (e) { reportarErro("domo:visao_sair", e); }
+            jogadoresComVisaoDomo.delete(id);
         }
-        if (blocoAcima) {
-            const acimaEhAr = blocoAcima.typeId === "minecraft:air" ||
-                blocoAcima.typeId === "minecraft:light_block";
-            if (acimaEhAr && bloco.typeId !== "minecraft:air" &&
-                bloco.typeId !== "minecraft:light_block") {
-                // Ar sobre chão sólido (terra, pedra, neve, folhas etc.):
-                // a luz fica nesse ar, rente ao chão.
-                return { alvoY: y + 1, jaExiste: blocoAcima.typeId === "minecraft:light_block" };
-            }
-        }
-        blocoAcima = bloco;
-    }
-    // Coluna toda sólida dentro da esfera (dentro de um morro): sem ar
-    // onde pôr a luz — pula; as colunas vizinhas (grade de 4) cobrem.
-    return null;
+    } catch (e) { reportarErro("domo:visao_atualizar", e); }
+    jogadoresDentroDeAlgumDomo.clear();
 }
 
-// Agenda a iluminação de um domo recém-criado (colocação em lotes).
-function agendarLuzesDomo(chave, domo) {
-    if (!domo.luzes) domo.luzes = [];
-    for (const col of colunasGradeLuzDomo(domo)) {
-        filaLuzesColocar.push({ dim: domo.dim, x: col.x, z: col.z, domoChave: chave, tentativas: 0 });
-    }
-}
-
-// Agenda a remoção de todas as luzes de um domo (limpeza em lotes).
+// Agenda a remoção de todas as luzes ANTIGAS de um domo (limpeza em lotes).
 // Só remove blocos que ainda são light_block — se o jogador construiu
 // algo no lugar da luz, a construção é preservada.
 function agendarRemocaoLuzesDomo(domo) {
@@ -1123,46 +1108,9 @@ function agendarRemocaoLuzesDomo(domo) {
     domo.luzes = [];
 }
 
-// Processa um lote das filas de luz. Chamado pelo loop do domo.
+// Processa um lote da fila de remoção de luzes antigas. Chamado pelo loop do domo.
 function processarFilasLuzDomo() {
-    // ── Colocar luzes ──
-    let colocouAlguma = false;
-    for (let i = 0; i < LOTE_LUZ_POR_PASSADA && filaLuzesColocar.length > 0; i++) {
-        const item = filaLuzesColocar.shift();
-        const domo = domosProtecao.get(item.domoChave);
-        if (!domo) continue; // domo removido antes de a luz ser colocada
-        try {
-            const dim = world.getDimension(item.dim);
-            // Encontra o chão da coluna e onde a luz deve ficar (rente ao chão).
-            const achado = encontrarChaoLuz(dim, domo, item.x, item.z);
-            if (!achado) continue; // sem chão na faixa: pula, as vizinhas cobrem
-            if (achado.chunkDescarregado) {
-                // Chunk ainda descarregado (borda do domo longe do jogador):
-                // tenta de novo depois, com limite de tentativas.
-                item.tentativas = (item.tentativas || 0) + 1;
-                if (item.tentativas < 1800) filaLuzesColocar.push(item);
-                continue;
-            }
-            const alvoY = achado.alvoY;
-            // Só registra a luz DEPOIS de confirmar que ela está no mundo.
-            // (A versão antiga registrava sem conferir, e o comando falhava.)
-            const ok = achado.jaExiste || colocarLuzInvisivel(dim, item.x, alvoY, item.z);
-            if (!ok) {
-                item.tentativas = (item.tentativas || 0) + 1;
-                if (item.tentativas < 20) filaLuzesColocar.push(item);
-                continue;
-            }
-            if (!domo.luzes) domo.luzes = [];
-            if (!domo.luzes.some((p) => p.x === item.x && p.y === alvoY && p.z === item.z)) {
-                domo.luzes.push({ x: item.x, y: alvoY, z: item.z });
-            }
-            colocouAlguma = true;
-        } catch (e) { reportarErro("domo:luz_colocar", e); }
-    }
-    // Salva a lista de luzes colocadas (para a limpeza após reload de mundo).
-    if (colocouAlguma) salvarDomosPersistidos();
-
-    // ── Remover luzes ──
+    // ── Remover luzes antigas ──
     for (let i = 0; i < LOTE_LUZ_POR_PASSADA && filaLuzesRemover.length > 0; i++) {
         const item = filaLuzesRemover.shift();
         try {
@@ -1170,7 +1118,7 @@ function processarFilasLuzDomo() {
             const bloco = dim.getBlock({ x: item.x, y: item.y, z: item.z });
             if (!bloco) {
                 // Chunk descarregado: tenta de novo depois (limite de tentativas).
-                item.tentativas++;
+                item.tentativas = (item.tentativas || 0) + 1;
                 if (item.tentativas < 1800) filaLuzesRemover.push(item);
                 continue;
             }
@@ -1195,7 +1143,6 @@ world.afterEvents.playerPlaceBlock.subscribe((event) => {
         };
         domosProtecao.set(chave, novoDomo);
         salvarDomosPersistidos();
-        agendarLuzesDomo(chave, novoDomo);
         block.dimension.runCommandAsync(`playsound beacon.activate @a ${block.location.x} ${block.location.y} ${block.location.z} 1 1`);
         block.dimension.spawnParticle("minecraft:totem_particle", { x: block.location.x + 0.5, y: block.location.y + 1, z: block.location.z + 0.5 });
         for (const p of world.getPlayers()) {
@@ -1267,14 +1214,6 @@ system.runInterval(() => {
                 continue;
             }
 
-            // Auto-reparo da iluminação: se o domo ficou sem nenhuma luz
-            // registrada (ex.: fila descartada ou registro fantasma da
-            // versão antiga), reagenda a grade inteira.
-            if (contadorDomo % 600 === 0 && (!domo.luzes || domo.luzes.length === 0) &&
-                !filaLuzesColocar.some((it) => it.domoChave === chave)) {
-                agendarLuzesDomo(chave, domo);
-            }
-
             // Partícula periódica no topo do bloco do domo e aura azulada
             if (contadorDomo % 10 === 0) {
                 dim.spawnParticle("minecraft:endrod", { x: centro.x, y: centro.y + 0.6, z: centro.z });
@@ -1304,6 +1243,14 @@ system.runInterval(() => {
 
             for (const p of jogadoresDentro) {
                 if (!p.isValid()) continue;
+
+                // Visão noturna do domo (só para quem NÃO é Superman):
+                // marca o jogador como dentro de algum domo e aplica/
+                // renova a visão noturna do domo. Quem tem superman_ativo
+                // já tem a visão da poção — aplicarVisaoNoturnaDomo não
+                // toca no efeito dele.
+                jogadoresDentroDeAlgumDomo.add(p.id);
+                aplicarVisaoNoturnaDomo(p);
 
                 // Calcula distância do jogador ao centro do domo
                 const dx = p.location.x - centro.x;
@@ -1355,6 +1302,9 @@ system.runInterval(() => {
             reportarErro("domo:loop", e);
         }
     }
+    // Saída do domo: tira a visão noturna do domo de quem saiu (e só
+    // de quem não é Superman — ver atualizarVisaoNoturnaDomos).
+    atualizarVisaoNoturnaDomos();
     processarFilasLuzDomo();
     atualizarHudDomos();
 }, 2);
