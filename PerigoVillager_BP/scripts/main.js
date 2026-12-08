@@ -555,6 +555,33 @@ function soproCongelanteContinuo(player) {
 // dispara sozinha ao segurar o item e o Sopro Congelante é um sopro contínuo
 // ao segurar o item — ambos são acionados pelo loop de vigilância abaixo.
 
+// REGENERAÇÃO DA ÉLITRO VOANDO COM OS PODERES DO SUPERMAN
+// Enquanto o jogador tem a tag "superman_ativo" e está planando com a
+// Elytra equipada, a Elytra recupera durabilidade aos poucos, para não
+// quebrar no meio do voo. Só repara a Elytra do slot de peito (nunca
+// Elytra no inventário nem outros itens) e só enquanto estiver planando
+// (isGliding); no chão, mesmo com os poderes ativos, não repara.
+// Ritmo: o loop de vigilância roda a cada 10 ticks (0,5s), e cada passada
+// recupera 1 de durabilidade = +2/s. A Elytra gasta 1 de durabilidade
+// por segundo de voo no vanilla, então voando com os poderes ela ainda
+// recupera +1/s líquidos. O dano nunca fica abaixo de 0 (durabilidade
+// nunca passa do máximo) e, quando os poderes acabam, a tag é removida
+// e a reparação para — a Elytra volta a gastar normal.
+// Detalhe da API: getEquipment devolve uma cópia do item, por isso o
+// item modificado precisa ser devolvido com setEquipment para valer.
+function regenerarElytraVoando(player) {
+    try {
+        const equipamento = player.getComponent("minecraft:equippable");
+        if (!equipamento) return;
+        const peito = equipamento.getEquipment(EquipmentSlot.Chest);
+        if (!peito || peito.typeId !== "minecraft:elytra") return;
+        const durabilidade = peito.getComponent("minecraft:durability");
+        if (!durabilidade || durabilidade.damage <= 0) return;
+        durabilidade.damage = Math.max(0, durabilidade.damage - 1);
+        equipamento.setEquipment(EquipmentSlot.Chest, peito);
+    } catch (e) { reportarErro("superman:elytra_regen", e); }
+}
+
 // ==========================================
 // 4. VIGILÂNCIA DE PODERES, VOO CONTROLADO COM ÉLITRO E CONTADOR DO SUPERMAN
 // ==========================================
@@ -610,6 +637,12 @@ system.runInterval(() => {
                     p.runCommandAsync("particle minecraft:sonic_explosion ~ ~ ~");
                     p.runCommandAsync("playsound firework.blast @s ~ ~ ~ 0.2 1.3");
                 }
+
+                // 3. Regeneração da Elytra: planando com os poderes do
+                // Superman, a Elytra equipada recupera 1 de durabilidade
+                // por passada do loop (0,5s) = +2/s, mais que o desgaste
+                // do voo — ela não quebra enquanto os poderes durarem.
+                regenerarElytraVoando(p);
             }
         } catch (e) { reportarErro("superman:elytra_fly", e); }
 
