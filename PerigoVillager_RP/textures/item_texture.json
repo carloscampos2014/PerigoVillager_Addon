@@ -8,12 +8,6 @@
     "fire_arrow": {
       "textures": "textures/items/fire_arrow"
     },
-    "calca14_visao_calor": {
-      "textures": "textures/items/blaze_powder"
-    },
-    "calca14_sopro_congelante": {
-      "textures": "textures/items/snowball"
-    },
     "calca14_pocao_icone": {
       "textures": "textures/items/experience_bottle"
     },

@@ -1,4 +1,4 @@
-import { world, system, EquipmentSlot, GameMode, ItemStack, BlockPermutation } from "@minecraft/server";
+import { world, system, EquipmentSlot, GameMode, ItemStack, BlockPermutation, EnchantmentType } from "@minecraft/server";
 import { ActionFormData, ModalFormData } from "@minecraft/server-ui";
 
 // Controla erros já reportados para não spammar o chat
@@ -35,40 +35,133 @@ function temItemEquipado(player, itemId) {
            (offhandItem && offhandItem.typeId === itemId);
 }
 
-// --- Poderes do Superman: itens especiais ---
-// IDs dos 2 itens de poder, dados pela Poção do Superman e removidos quando os
-// poderes acabam. Só funcionam com a tag "superman_ativo".
-const ITEM_CALOR = "calca14:visao_calor";
-const ITEM_GELO = "calca14:sopro_congelante";
-const ITENS_SUPERMAN = [ITEM_CALOR, ITEM_GELO];
+// --- Elytra do Superman: dada ao beber a Poção do Superman ---
+// A Elytra é "toda encantada": Inquebrável III (Unbreaking III) +
+// Remendo I (Mending I), com o nome "Elytra do Superman".
+// Regras:
+// - Se o jogador JÁ tiver essa Elytra encantada (vestida ou no
+//   inventário), NÃO ganha outra — continua com a mesma.
+// - Se não tiver, ganha uma: vai direto para o slot de peito se ele
+//   estiver vazio, senão vai para o inventário.
+// - Quando os poderes acabam, some SÓ a Elytra que FOI DADA nesta
+//   ativação. Para distinguir da Elytra própria do jogador, a entrega
+//   é registrada numa dynamic property ("elytra_superman_dada") e a
+//   Elytra dada é identificada pelo nome + os 2 encantamentos. Uma
+//   Elytra própria (sem nome/encantamentos do Superman, ou uma
+//   Elytra do Superman que o jogador já tinha antes de beber a
+//   poção) nunca é removida no fim dos poderes.
+const NOME_ELYTRA_SUPERMAN = "Elytra do Superman";
+const PROP_ELYTRA_SUPERMAN_DADA = "elytra_superman_dada";
 
-// Verifica se o jogador já tem o item no inventário ou equipado.
-function temItemNoInventario(player, itemId) {
-    if (temItemEquipado(player, itemId)) return true;
+function ehElytraSuperman(item) {
+    if (!item || item.typeId !== "minecraft:elytra") return false;
+    try {
+        if (item.nameTag !== NOME_ELYTRA_SUPERMAN) return false;
+    } catch (e) { return false; }
+    // Nome certo: confere os 2 encantamentos quando o componente existe.
+    try {
+        const enc = item.getComponent("minecraft:enchantable");
+        if (!enc) return true; // sem componente: vale só o nome
+        const inquebravel = enc.getEnchantment("unbreaking");
+        const remendo = enc.getEnchantment("mending");
+        const nivelInq = inquebravel ? inquebravel.level : 0;
+        const nivelRem = remendo ? remendo.level : 0;
+        return nivelInq >= 3 && nivelRem >= 1;
+    } catch (e) { return true; }
+}
+
+function temElytraSuperman(player) {
+    try {
+        const equipamento = player.getComponent("minecraft:equippable");
+        if (equipamento && ehElytraSuperman(equipamento.getEquipment(EquipmentSlot.Chest))) return true;
+    } catch (e) {}
     try {
         const inv = player.getComponent("minecraft:inventory");
-        if (!inv || !inv.container) return false;
-        for (let i = 0; i < inv.container.size; i++) {
-            const it = inv.container.getItem(i);
-            if (it && it.typeId === itemId) return true;
+        if (inv && inv.container) {
+            for (let i = 0; i < inv.container.size; i++) {
+                if (ehElytraSuperman(inv.container.getItem(i))) return true;
+            }
         }
-    } catch (e) { /* sem inventário acessível: trata como não tem */ }
+    } catch (e) {}
     return false;
 }
 
-// Dá 1 unidade do item ao jogador, se ele ainda não tiver. Retorna true se deu.
-function darItemSuperman(player, itemId) {
+function criarElytraSuperman() {
+    const elytra = new ItemStack("minecraft:elytra", 1);
+    try { elytra.nameTag = NOME_ELYTRA_SUPERMAN; } catch (e) {}
     try {
-        if (temItemNoInventario(player, itemId)) return false;
+        const enc = elytra.getComponent("minecraft:enchantable");
+        if (enc) {
+            for (const [tipo, nivel] of [["unbreaking", 3], ["mending", 1]]) {
+                try {
+                    const encTipo = new EnchantmentType(tipo);
+                    if (typeof enc.canAddEnchantment === "function" && !enc.canAddEnchantment({ type: encTipo, level: nivel })) continue;
+                    enc.addEnchantment({ type: encTipo, level: nivel });
+                } catch (e) { /* encantamento não aplicado: a Elytra continua válida */ }
+            }
+        }
+    } catch (e) {}
+    return elytra;
+}
+
+// Dá a Elytra do Superman se o jogador ainda não tiver uma.
+// Retorna true se deu (e registra que foi dada), false se já tinha.
+function darElytraSuperman(player) {
+    try {
+        if (temElytraSuperman(player)) return false;
+        const elytra = criarElytraSuperman();
+        const equipamento = player.getComponent("minecraft:equippable");
+        // Slot de peito vazio: já veste a Elytra, pronta para planar.
+        if (equipamento && !equipamento.getEquipment(EquipmentSlot.Chest)) {
+            try {
+                equipamento.setEquipment(EquipmentSlot.Chest, elytra);
+                player.setDynamicProperty(PROP_ELYTRA_SUPERMAN_DADA, true);
+                return true;
+            } catch (e) {}
+        }
+        // Peito ocupado: vai para o inventário.
+        try {
+            const inv = player.getComponent("minecraft:inventory");
+            if (inv && inv.container) {
+                const sobra = inv.container.addItem(elytra);
+                if (!sobra) {
+                    player.setDynamicProperty(PROP_ELYTRA_SUPERMAN_DADA, true);
+                    return true;
+                }
+            }
+        } catch (e) {}
+    } catch (e) { reportarErro("superman:dar_elytra", e); }
+    return false;
+}
+
+// Remove a Elytra do Superman SOMENTE se ela foi dada nesta ativação
+// (dynamic property marcada na entrega). A Elytra própria do jogador
+// — ou uma Elytra do Superman que ele já tinha antes — não é tocada.
+function removerElytraSupermanDada(player) {
+    try {
+        if (!player.getDynamicProperty(PROP_ELYTRA_SUPERMAN_DADA)) return;
+    } catch (e) { return; }
+    let removeu = false;
+    try {
+        const equipamento = player.getComponent("minecraft:equippable");
+        if (equipamento && ehElytraSuperman(equipamento.getEquipment(EquipmentSlot.Chest))) {
+            try { equipamento.setEquipment(EquipmentSlot.Chest, undefined); removeu = true; } catch (e) {}
+        }
+    } catch (e) {}
+    try {
         const inv = player.getComponent("minecraft:inventory");
         if (inv && inv.container) {
-            const sobra = inv.container.addItem(new ItemStack(itemId, 1));
-            if (!sobra) return true;
+            for (let i = 0; i < inv.container.size; i++) {
+                if (ehElytraSuperman(inv.container.getItem(i))) {
+                    try { inv.container.setItem(i, undefined); removeu = true; } catch (e) {}
+                }
+            }
         }
-    } catch (e) { reportarErro("superman:dar_item", e); }
-    // Fallback via comando caso o inventário esteja cheio/inacessível.
-    try { player.runCommandAsync(`give @s ${itemId} 1`); return true; }
-    catch (e) { reportarErro("superman:dar_item_give", e); return false; }
+    } catch (e) {}
+    // Mesmo se a Elytra não estiver mais com o jogador (jogou fora,
+    // guardou num baú), limpa o registro — não há nada para remover.
+    try { player.setDynamicProperty(PROP_ELYTRA_SUPERMAN_DADA, undefined); } catch (e) {}
+    return removeu;
 }
 
 function reportarErro(contexto, erro) {
@@ -318,242 +411,25 @@ world.afterEvents.itemCompleteUse.subscribe((event) => {
 
         player.addTag("superman_ativo");
 
-        // Entrega os 2 itens de poder (só se o jogador ainda não tiver cada um).
-        // Eles somem do inventário quando os poderes acabarem (ver vigilância).
-        for (const idPoder of ITENS_SUPERMAN) darItemSuperman(player, idPoder);
+        // Entrega a Elytra do Superman (só se o jogador ainda não tiver
+        // essa Elytra encantada). Ela some quando os poderes acabarem
+        // (ver vigilância) — só some a Elytra dada aqui, nunca a própria.
+        darElytraSuperman(player);
 
         // Habilita voo se Education Edition estiver ativo
         player.runCommandAsync("ability @s mayfly true");
 
         player.sendMessage("§e§lVocê ganhou os poderes do Superman! Ao planar com a Élitro (Elytra), você tem propulsão infinita e voa como um foguete!");
-        player.sendMessage("§b§l[Superman] §fVocê recebeu: Visão de Calor e Sopro Congelante. Segure cada item para usar o poder — eles somem quando os poderes acabarem!");
+        player.sendMessage("§b§l[Superman] §fVocê recebeu a Elytra do Superman (Inquebrável III + Remendo I)! Se já tinha essa Elytra, continua com a mesma. Ela some quando os poderes acabarem!");
     }
 });
 
 // ==========================================
-// 3B. PODERES DO SUPERMAN: VISÃO DE CALOR E SOPRO CONGELANTE
+// 3B. PODERES DO SUPERMAN: VISÃO DE CALOR E SOPRO CONGELANTE — REMOVIDOS
+// Os 2 poderes foram removidos (inúteis, na avaliação do jogador).
+// No lugar deles, a Poção do Superman dá a Elytra do Superman
+// (ver seção acima). A regeneração da Elytra voando continua abaixo.
 // ==========================================
-// VISÃO DE CALOR — SEM projétil e SEM explosão. A ignição é um raycast
-// direto, puro: parte dos olhos do jogador, segue a direção exata do
-// olhar até 30 blocos e incendeia o primeiro alvo que atinge. Não há
-// bola de fogo, não há explosão e nada depende da física de projétil —
-// por isso funciona igual no chão, parado e VOANDO (Elytra/mayfly):
-// o raycast é geometria (olhos + direção do olhar), não velocidade.
-// Voando alto e mirando para baixo, o raycast desce até o chão/alvo
-// lá embaixo e incendeia lá, sem parar no ar.
-// TUDO que o olhar atinge pega fogo — qualquer entidade fica em chamas
-// e o bloco atingido é incendiado. A fireball do ghast NÃO é summonable
-// no Bedrock, por isso ela nunca é usada aqui.
-// Cooldown da Visão de Calor automática (jogadorId -> tick do último disparo).
-const cooldownCalor = new Map();
-
-// Blocos que o raycast de calor atravessa sem parar (não são "alvo").
-function calorAtravessa(tipo) {
-    return tipo === "minecraft:air" ||
-        tipo === "minecraft:water" ||
-        tipo === "minecraft:flowing_water" ||
-        tipo === "minecraft:light_block" ||
-        tipo === "minecraft:snow_layer";
-}
-
-// Raycast de fogo: partículas de fogo ao longo da direção do olhar até
-// 30 blocos. TUDO que estiver no caminho pega fogo de verdade: qualquer
-// entidade (mob hostil, passivo ou outro jogador) fica em chamas por 8s
-// com dano, e o bloco atingido é incendiado na face do impacto.
-// Sem explosão: só chama + partículas de fogo.
-function ataqueCalorRaycast(player) {
-    try {
-        const dim = player.dimension;
-        const view = player.getViewDirection();
-        const olho = { x: player.location.x, y: player.location.y + 1.6, z: player.location.z };
-        let anterior = { x: olho.x, y: olho.y, z: olho.z };
-        for (let d = 1; d <= 30; d++) {
-            const p = { x: olho.x + view.x * d, y: olho.y + view.y * d, z: olho.z + view.z * d };
-            try { dim.spawnParticle("minecraft:basic_flame_particle", p); } catch (e) {}
-            // Entidade primeiro: um mob na frente de uma parede pega fogo
-            // antes do raio parar na parede. QUALQUER entidade no caminho
-            // pega fogo — não só mob hostil (nunca quem atirou).
-            try {
-                const alvos = dim.getEntities({ location: p, maxDistance: 1.5 });
-                let atingiu = false;
-                for (const alvo of alvos) {
-                    if (!alvo.isValid() || alvo.id === player.id) continue;
-                    if (alvo.typeId === "minecraft:item") continue;
-                    try { alvo.setOnFire(8); } catch (e) {}
-                    try { alvo.applyDamage(6, { cause: "fire" }); } catch (e) {}
-                    atingiu = true;
-                }
-                if (atingiu) return;
-            } catch (e) {}
-            // Bloco sólido: incendeia a face atingida (a célula de ar de
-            // onde o olhar veio) e o ar acima do bloco. Só acende onde
-            // já há ar — nenhum bloco sólido é substituído.
-            try {
-                const bloco = dim.getBlock({ x: Math.floor(p.x), y: Math.floor(p.y), z: Math.floor(p.z) });
-                if (bloco && !calorAtravessa(bloco.typeId)) {
-                    acenderFogo(dim, anterior);
-                    acenderFogo(dim, { x: Math.floor(p.x), y: Math.floor(p.y) + 1, z: Math.floor(p.z) });
-                    return;
-                }
-            } catch (e) {}
-            anterior = p;
-        }
-    } catch (e) { reportarErro("superman:calor_raycast", e); }
-}
-
-// Utilitário: acende fogo (bloco fire) numa célula de ar. Não substitui
-// nenhum bloco sólido — só incendeia onde já há ar.
-function acenderFogo(dim, pos) {
-    try {
-        const x = Math.floor(pos.x), y = Math.floor(pos.y), z = Math.floor(pos.z);
-        const bloco = dim.getBlock({ x, y, z });
-        if (!bloco || bloco.typeId !== "minecraft:air") return false;
-        dim.runCommandAsync(`setblock ${x} ${y} ${z} fire`);
-        return true;
-    } catch (e) { return false; }
-}
-
-// Visão de Calor AUTOMÁTICA: incendeia sozinha por raycast assim que o
-// jogador SEGURAR o item (não precisa clicar/usar). 1 disparo por
-// segundo, só com poderes ativos. Funciona voando, no chão ou parado.
-// Chamada pelo loop de vigilância (roda a cada 10 ticks).
-function calorAutomatico(player) {
-    const tick = system.currentTick;
-    const ultimo = cooldownCalor.get(player.id) ?? -100;
-    if (tick - ultimo < 20) return; // 20 ticks = 1s
-    cooldownCalor.set(player.id, tick);
-    try { player.runCommandAsync("playsound item.firecharge.use @s ~ ~ ~ 1 1"); } catch (e) {}
-    ataqueCalorRaycast(player);
-}
-
-// Cobre uma coluna (x, z) com neve de tempestade. A superfície do chão é
-// procurada descendo de yAncoragem (um ponto ACIMA do ponto mirado, em
-// geral os olhos do jogador ou o ponto do olhar + 2) até 45 blocos
-// abaixo — por isso funciona também voando alto e mirando para baixo:
-// a varredura desce até o chão lá embaixo, onde o olhar está apontando,
-// e a neve cai lá, não nos pés do jogador no ar. Se o topo for água
-// superficial, congela em gelo; se for bloco sólido com ar acima, coloca
-// uma camada de neve. Retorna true se fez algo. Nunca substitui bloco
-// sólido, construção ou bloco de luz do domo — e nunca coloca neve na
-// célula dos pés/cabeça do próprio jogador.
-function cobrirChaoNevasca(dim, cx, cz, yAncoragem, player) {
-    try {
-        const px = Math.floor(player.location.x);
-        const py = Math.floor(player.location.y);
-        const pz = Math.floor(player.location.z);
-        for (let y = yAncoragem; y >= yAncoragem - 45; y--) {
-            const bloco = dim.getBlock({ x: cx, y, z: cz });
-            if (!bloco) return false;
-            if (bloco.typeId === "minecraft:air" || bloco.typeId === "minecraft:light_block") continue;
-            if (bloco.typeId === "minecraft:snow_layer") return false; // já coberto
-            if (bloco.typeId === "minecraft:water" || bloco.typeId === "minecraft:flowing_water") {
-                dim.runCommandAsync(`setblock ${cx} ${y} ${cz} ice`);
-                return true;
-            }
-            // Bloco sólido: a neve vai na célula acima dele, só se for ar.
-            const acima = dim.getBlock({ x: cx, y: y + 1, z: cz });
-            if (!acima || acima.typeId !== "minecraft:air") return false;
-            // Nunca cobre os pés/cabeça do jogador.
-            if (cx === px && cz === pz && (y + 1 === py || y + 1 === py + 1)) return false;
-            dim.runCommandAsync(`setblock ${cx} ${y + 1} ${cz} snow_layer`);
-            return true;
-        }
-    } catch (e) {}
-    return false;
-}
-
-// Sopro Congelante CONTÍNUO — uma NEVASCA NA DIREÇÃO DO OLHAR: enquanto
-// segurar o item, a cada 10 ticks espalha uma nuvem densa de flocos em
-// cone PROJETADO A PARTIR DOS OLHOS ao longo da direção do olhar
-// (alcance ~15 blocos, com a direção vertical do olhar incluída —
-// mirando para baixo, o cone desce; mirando para cima, sobe), congela
-// QUALQUER criatura no cone à frente (slowness por 100 ticks + dano) e
-// deixa o chão SOB O CONE, lá onde o olhar aponta, coberto de neve como
-// depois de uma tempestade — a neve persiste depois do sopro. Água
-// superficial atingida pelo cone congela em gelo. Nada disso acontece
-// nos pés do jogador: o cone e a neve começam a 2 blocos dos olhos e
-// seguem o olhar.
-// Chamada pelo loop de vigilância (roda a cada 10 ticks).
-function soproCongelanteContinuo(player) {
-    try {
-        const dim = player.dimension;
-        const view = player.getViewDirection();
-        const olho = { x: player.location.x, y: player.location.y + 1.6, z: player.location.z };
-        // Nevasca: 3 flocos por passo ao longo do olhar (com a componente
-        // vertical do olhar), cone abrindo conforme se afasta. Até 15 blocos.
-        for (let d = 1; d <= 15; d++) {
-            const espalhar = 0.3 + d * 0.18;
-            for (let i = 0; i < 3; i++) {
-                const p = {
-                    x: olho.x + view.x * d + (Math.random() - 0.5) * espalhar * 2,
-                    y: olho.y + view.y * d + (Math.random() - 0.5) * espalhar,
-                    z: olho.z + view.z * d + (Math.random() - 0.5) * espalhar * 2
-                };
-                try { dim.spawnParticle("minecraft:snowflake_particle", p); } catch (e) {}
-            }
-        }
-        // Flocos caindo de cima sobre a área do cone — caem SOBRE o ponto
-        // do olhar a cada distância, não sobre os pés do jogador.
-        for (let i = 0; i < 10; i++) {
-            const d = 2 + Math.random() * 12;
-            const centro = { x: olho.x + view.x * d, y: olho.y + view.y * d, z: olho.z + view.z * d };
-            const p = {
-                x: centro.x + (Math.random() - 0.5) * 4,
-                y: centro.y + 1 + Math.random() * 2,
-                z: centro.z + (Math.random() - 0.5) * 4
-            };
-            try { dim.spawnParticle("minecraft:snowflake_particle", p); } catch (e) {}
-        }
-        // Neve no chão + água congelada: varre as colunas do cone, com o
-        // centro de cada coluna calculado NO PONTO 3D DO OLHAR (olhos +
-        // direção * distância, incluindo a altura). Máx. 12 colunas por
-        // chamada (a cada 10 ticks) para não pesar — segurando o sopro
-        // por alguns segundos, a tempestade cobre o chão à frente, onde
-        // o jogador está mirando. A superfície é achada descendo do ponto
-        // mirado, então voando alto e mirando para baixo a neve cobre o
-        // chão lá embaixo, e nunca os pés do jogador no ar.
-        let colocadas = 0;
-        const colunas = new Set();
-        for (let d = 2; d <= 15 && colocadas < 12; d += 2) {
-            const centro = { x: olho.x + view.x * d, y: olho.y + view.y * d, z: olho.z + view.z * d };
-            const yAncoragem = Math.floor(Math.max(olho.y, centro.y)) + 2;
-            for (const [ox, oz] of [[0, 0], [-1, 0], [1, 0], [0, -1], [0, 1]]) {
-                if (colocadas >= 12) break;
-                const cx = Math.floor(centro.x) + ox;
-                const cz = Math.floor(centro.z) + oz;
-                const chave = cx + "," + cz;
-                if (colunas.has(chave)) continue;
-                colunas.add(chave);
-                if (cobrirChaoNevasca(dim, cx, cz, yAncoragem, player)) colocadas++;
-            }
-        }
-        // Congela QUALQUER criatura no cone à frente (hostil ou passiva,
-        // nunca jogadores): direção parecida com o olhar (produto escalar
-        // > 0.7) e distância < 15 a partir do jogador.
-        const mobs = dim.getEntities({ location: player.location, maxDistance: 15 });
-        for (const mob of mobs) {
-            if (!mob.isValid() || mob.id === player.id) continue;
-            if (mob.typeId === "minecraft:player" || mob.typeId === "minecraft:item") continue;
-            const dx = mob.location.x - player.location.x;
-            const dy = (mob.location.y + 1) - (player.location.y + 1.6);
-            const dz = mob.location.z - player.location.z;
-            const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-            if (dist < 1 || dist > 15) continue;
-            const dot = (dx * view.x + dy * view.y + dz * view.z) / dist;
-            if (dot < 0.7) continue;
-            try { mob.addEffect("minecraft:slowness", 100, { amplifier: 2 }); } catch (e) {}
-            try { mob.applyDamage(4, { cause: "magic" }); } catch (e) {}
-            try { dim.spawnParticle("minecraft:snowflake_particle", { x: mob.location.x, y: mob.location.y + 1, z: mob.location.z }); } catch (e) {}
-        }
-        if (system.currentTick % 20 === 0) {
-            try { player.runCommandAsync("playsound block.snow.break @s ~ ~ ~ 0.7 0.8"); } catch (e) {}
-        }
-    } catch (e) { reportarErro("superman:sopro_cone", e); }
-}
-
-// NOTA: os poderes de ataque NÃO usam mais itemUse (clique). Visão de Calor
-// dispara sozinha ao segurar o item e o Sopro Congelante é um sopro contínuo
-// ao segurar o item — ambos são acionados pelo loop de vigilância abaixo.
 
 // REGENERAÇÃO DA ÉLITRO VOANDO COM OS PODERES DO SUPERMAN
 // Enquanto o jogador tem a tag "superman_ativo" e está planando com a
@@ -599,12 +475,12 @@ system.runInterval(() => {
         if (!temResistencia) {
             p.removeTag("superman_ativo");
             p.runCommandAsync("ability @s mayfly false");
-            // Os 2 itens de poder somem junto com os poderes.
-            for (const idPoder of ITENS_SUPERMAN) {
-                p.runCommandAsync(`clear @s ${idPoder}`);
-            }
+            // A Elytra do Superman some junto com os poderes — SÓ a que
+            // foi dada ao beber a poção. A Elytra própria do jogador
+            // (ou uma Elytra do Superman que ele já tinha) fica.
+            removerElytraSupermanDada(p);
             p.sendMessage("§c§lSeus poderes se esgotaram!");
-            p.sendMessage("§c§l[Superman] §fA Visão de Calor e o Sopro Congelante sumiram junto com os poderes.");
+            p.sendMessage("§c§l[Superman] §fA Elytra do Superman sumiu junto com os poderes.");
             continue;
         }
 
@@ -645,11 +521,6 @@ system.runInterval(() => {
                 regenerarElytraVoando(p);
             }
         } catch (e) { reportarErro("superman:elytra_fly", e); }
-
-        // ── Visão de Calor AUTOMÁTICA e Sopro Congelante CONTÍNUO ──
-        // Disparam sozinhos ao SEGURAR o item (sem clicar), só com poderes ativos.
-        if (temItemEquipado(p, ITEM_CALOR)) calorAutomatico(p);
-        if (temItemEquipado(p, ITEM_GELO)) soproCongelanteContinuo(p);
 
         // ── HUD unificado: Superman + Domo + Mapa dos Domos (evita conflito de setActionBar) ──
         const ticksRestantes = temResistencia.duration;
