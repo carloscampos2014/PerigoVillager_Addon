@@ -1516,6 +1516,22 @@ function encontrarDomoMaisProximo(player) {
     return melhor;
 }
 
+function listarDomosPendentes() {
+    // Domos sorteados na primeira carga do mundo mas ainda sem chunk
+    // carregado: existem só como plano (x, z, tipo) e viram bloco quando
+    // alguém chegar perto. O mapa os mostra para o jogador saber para
+    // onde ir, em vez de só aparecerem depois de colocados.
+    try {
+        const raw = world.getDynamicProperty(PROP_DOMOS_PENDENTES);
+        if (!raw) return [];
+        const lista = JSON.parse(raw);
+        if (!Array.isArray(lista)) return [];
+        return lista.filter((d) => d && Number.isFinite(d.x) && Number.isFinite(d.z));
+    } catch (e) {
+        return [];
+    }
+}
+
 function construirGradeMapa(player, escala) {
     const raioCelulas = 4; // Grade 9x9 centrada no jogador
     const tamanho = raioCelulas * 2 + 1;
@@ -1540,10 +1556,27 @@ function construirGradeMapa(player, escala) {
         }
     }
 
+    // Domos pendentes (só existem como plano ainda): entram na grade com
+    // cor própria, sem sobrescrever domo colocado nem o jogador.
+    if (player.dimension.id === "minecraft:overworld") {
+        for (const pend of listarDomosPendentes()) {
+            const dx = pend.x + 0.5 - player.location.x;
+            const dz = pend.z + 0.5 - player.location.z;
+            const gx = Math.round(dx / escala);
+            const gz = Math.round(dz / escala);
+            if (Math.abs(gx) <= raioCelulas && Math.abs(gz) <= raioCelulas) {
+                const col = gx + raioCelulas;
+                const row = gz + raioCelulas;
+                if (grade[row][col] === "empty") grade[row][col] = "pending";
+            }
+        }
+    }
+
     const cores = {
         empty: "§8■",
         player: "§a■",
         dome: "§b■",
+        pending: "§d■",
         player_dome: "§e■",
         edge: "§6■"
     };
@@ -1564,12 +1597,28 @@ function formatarInfoDomo(player, domo, indice) {
     return `§b[${indice}] §f${dimNome} §a(${domo.x}, ${domo.y}, ${domo.z}) §7• ${dist}b (${dir})`;
 }
 
+function formatarInfoDomoPendente(player, pend, indice) {
+    // Pendente não tem altura (y) ainda nem bloco no mundo: mostra X/Z,
+    // distância e direção a partir do jogador. Domos de vila podem mudar
+    // um pouco de lugar ao serem colocados (busca por bioma de vila).
+    if (player.dimension.id !== "minecraft:overworld") {
+        return `§d[P${indice}] §fOverworld §a(${pend.x}, ~, ${pend.z}) §7• outra dim. §d• pendente`;
+    }
+    const dx = pend.x + 0.5 - player.location.x;
+    const dz = pend.z + 0.5 - player.location.z;
+    const dist = Math.floor(Math.sqrt(dx * dx + dz * dz));
+    const dir = direcaoCardeal(dx, dz);
+    const aprox = pend.tipo === "vila" ? " §7(aprox.)" : "";
+    return `§d[P${indice}] §fOverworld §a(${pend.x}, ~, ${pend.z})${aprox} §7• ${dist}b (${dir}) §d• pendente`;
+}
+
 function enviarListaDomosChat(player) {
     const px = Math.floor(player.location.x);
     const py = Math.floor(player.location.y);
     const pz = Math.floor(player.location.z);
     player.sendMessage(`§b§l[Mapa dos Domos] §fSua posição: §a(${px}, ${py}, ${pz}) §7[${nomeDimensao(player.dimension.id)}]`);
-    if (domosProtecao.size === 0) {
+    const pendentes = listarDomosPendentes();
+    if (domosProtecao.size === 0 && pendentes.length === 0) {
         player.sendMessage("§7Nenhum domo registrado no mundo.");
         return;
     }
@@ -1577,6 +1626,14 @@ function enviarListaDomosChat(player) {
     for (const [, domo] of domosProtecao) {
         player.sendMessage(formatarInfoDomo(player, domo, i));
         i++;
+    }
+    if (pendentes.length > 0) {
+        player.sendMessage(`§d§lDomos pendentes (${pendentes.length}) — ainda não gerados, aparecem ao chegar perto:`);
+        let j = 1;
+        for (const pend of pendentes) {
+            player.sendMessage(formatarInfoDomoPendente(player, pend, j));
+            j++;
+        }
     }
 }
 
@@ -1596,18 +1653,29 @@ function abrirMapaDomos(player, escala = 50) {
         "",
         construirGradeMapa(player, escala),
         "§7S ↓  |  ← O / L →",
-        "§a■ §7Você   §b■ §7Domo   §6■ §7Fora da borda   §e■ §7No domo",
+        "§a■ §7Você   §b■ §7Domo   §d■ §7Pendente   §6■ §7Fora da borda   §e■ §7No domo",
         ""
     ];
 
-    if (domosProtecao.size === 0) {
+    const pendentes = listarDomosPendentes();
+    if (domosProtecao.size === 0 && pendentes.length === 0) {
         linhas.push("§7Nenhum domo registrado no mundo.");
     } else {
-        linhas.push(`§b§lDomos (${domosProtecao.size}):`);
-        let i = 1;
-        for (const [, domo] of domosProtecao) {
-            linhas.push(formatarInfoDomo(player, domo, i));
-            i++;
+        if (domosProtecao.size > 0) {
+            linhas.push(`§b§lDomos (${domosProtecao.size}):`);
+            let i = 1;
+            for (const [, domo] of domosProtecao) {
+                linhas.push(formatarInfoDomo(player, domo, i));
+                i++;
+            }
+        }
+        if (pendentes.length > 0) {
+            linhas.push(`§d§lDomos pendentes (${pendentes.length}) — ainda não gerados:`);
+            let j = 1;
+            for (const pend of pendentes) {
+                linhas.push(formatarInfoDomoPendente(player, pend, j));
+                j++;
+            }
         }
     }
 
