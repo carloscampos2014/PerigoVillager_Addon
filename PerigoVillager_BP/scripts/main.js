@@ -1038,8 +1038,18 @@ system.run(() => {
 // ainda usa eles — o DOMO é que não usa mais.
 // ==========================================
 const RAIO_DOMO = 64;               // raio da esfera do domo
-const DURACAO_VISAO_DOMO = 400;     // 20s: duração da visão noturna do domo
-const RENOVAR_VISAO_DOMO = 100;     // renova quando faltam menos de 5s
+// CAUSA DO PISCAR (corrigido): a visão noturna do Minecraft pisca como
+// aviso quando faltam ~10s (200 ticks) para o efeito acabar. Antes a
+// duração era 400 ticks (20s) e a renovação só acontecia com <100 ticks
+// (5s) restantes — ou seja, a cada ciclo o jogador passava ~5s na zona
+// do piscar antes de renovar. Agora a duração é 1200 ticks (60s) e a
+// renovação acontece com <600 ticks (30s) restantes: a duração nunca
+// cai abaixo de 30s, bem longe da zona do piscar, e a renovação só
+// estende um efeito que ainda está longe de acabar (sem reiniciar o
+// fade de entrada). O loop do domo roda a cada 2 ticks, então a
+// detecção dentro/fora nunca foi o problema — o intervalo já era curto.
+const DURACAO_VISAO_DOMO = 1200;    // 60s: duração da visão noturna do domo
+const RENOVAR_VISAO_DOMO = 600;     // renova quando faltam menos de 30s
 const LOTE_LUZ_POR_PASSADA = 25;    // remoção de luzes antigas, em lotes
 
 // Fila de remoção das luzes antigas: { dim, x, y, z, tentativas }.
@@ -1050,6 +1060,11 @@ const filaLuzesRemover = [];
 const jogadoresComVisaoDomo = new Set();
 // Jogadores dentro de algum domo NESTA passada do loop do domo.
 const jogadoresDentroDeAlgumDomo = new Set();
+// Passadas seguidas fora do domo por jogador (histerese na borda):
+// só remove a visão depois de 20 passadas seguidas fora (40 ticks = 2s).
+// Sem isso, um jogador parado perto do limite do domo entrava/saía do
+// registro a cada passada e a visão piscava na borda.
+const saidasDomoSeguidas = new Map();
 
 // Aplica/renova a visão noturna do domo num jogador dentro do domo.
 // NUNCA toca em quem tem superman_ativo (ele já tem a visão da poção).
@@ -1060,6 +1075,7 @@ function aplicarVisaoNoturnaDomo(player) {
             // Já tem a visão noturna da poção: não aplica a do domo e
             // tira o jogador do registro do domo SEM remover o efeito.
             jogadoresComVisaoDomo.delete(player.id);
+            saidasDomoSeguidas.delete(player.id);
             return;
         }
         const efeito = player.getEffect("minecraft:night_vision");
@@ -1069,12 +1085,14 @@ function aplicarVisaoNoturnaDomo(player) {
             // o efeito — deixa ele como está e não registra no domo.
             return;
         }
-        // Renova só quando está acabando (ou não existe): não reescreve
-        // o efeito a cada 2 ticks.
+        // Renova só quando ainda faltam menos de 30s (ou não existe):
+        // nunca deixa a duração cair perto da zona do piscar (~10s) e
+        // não reescreve o efeito a cada 2 ticks.
         if (!efeito || efeito.duration < RENOVAR_VISAO_DOMO) {
             player.addEffect("minecraft:night_vision", DURACAO_VISAO_DOMO, { amplifier: 0 });
         }
         jogadoresComVisaoDomo.add(player.id);
+        saidasDomoSeguidas.set(player.id, 0);
     } catch (e) { reportarErro("domo:visao_noturna", e); }
 }
 
@@ -1086,12 +1104,19 @@ function atualizarVisaoNoturnaDomos() {
     try {
         for (const id of [...jogadoresComVisaoDomo]) {
             const p = world.getPlayers().find((pl) => pl.id === id);
-            if (!p || !p.isValid()) { jogadoresComVisaoDomo.delete(id); continue; }
-            if (p.hasTag("superman_ativo")) { jogadoresComVisaoDomo.delete(id); continue; }
-            if (jogadoresDentroDeAlgumDomo.has(id)) continue;
-            // Saiu do domo e não é Superman: remove só a visão do domo.
+            if (!p || !p.isValid()) { jogadoresComVisaoDomo.delete(id); saidasDomoSeguidas.delete(id); continue; }
+            if (p.hasTag("superman_ativo")) { jogadoresComVisaoDomo.delete(id); saidasDomoSeguidas.delete(id); continue; }
+            if (jogadoresDentroDeAlgumDomo.has(id)) { saidasDomoSeguidas.set(id, 0); continue; }
+            // Fora do domo: só remove depois de 20 passadas seguidas
+            // fora (40 ticks = 2s). Uma saída momentânea / oscilação
+            // na borda não tira a visão — e não faz ela piscar.
+            const foraSeguidas = (saidasDomoSeguidas.get(id) || 0) + 1;
+            saidasDomoSeguidas.set(id, foraSeguidas);
+            if (foraSeguidas < 20) continue;
+            // Saiu do domo de verdade e não é Superman: remove só a visão do domo.
             try { p.removeEffect("minecraft:night_vision"); } catch (e) { reportarErro("domo:visao_sair", e); }
             jogadoresComVisaoDomo.delete(id);
+            saidasDomoSeguidas.delete(id);
         }
     } catch (e) { reportarErro("domo:visao_atualizar", e); }
     jogadoresDentroDeAlgumDomo.clear();
