@@ -6,15 +6,14 @@
     },
     "tags": [ "crafting_table" ],
     "pattern": [
-      " T ",
-      " O ",
+      " C ",
+      " C ",
       " A "
     ],
     "key": {
-      "T": { "item": "minecraft:wheat" },
-      "O": { "item": "minecraft:spider_eye" },
+      "C": { "item": "minecraft:sugar_cane" },
       "A": { "item": "minecraft:potion" }
     },
-    "result": { "item": "calca14:pocao_superman" }
+    "result": { "item": "calca14:pocao_superman", "count": 4 }
   }
 }

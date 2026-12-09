@@ -32,7 +32,7 @@ Projétil especial que, enquanto em voo, mata instantaneamente qualquer monstro 
 
 ### Poção do Superman (`calca14:pocao_superman`)
 Ao ser consumida, aplica 11 efeitos por 3 horas: Regeneração, Absorção, Resistência, Resistência a Fogo, Respiração Aquática, Força, Pressa, Velocidade, Pulo, Visão Noturna e Queda Lenta.
-- Crafting (com forma): Trigo (topo) + Olho de Aranha (meio) + Qualquer Poção (baixo), em coluna na bancada.
+- Crafting (com forma): Cana-de-Açúcar (topo) + Cana-de-Açúcar (meio) + Qualquer Poção (baixo), em coluna na bancada. Rende 4 poções.
 
 ---
 
