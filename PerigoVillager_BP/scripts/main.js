@@ -577,10 +577,12 @@ system.runInterval(() => {
 const PROP_ANCORAS_LISTA = "ancoras_retorno_lista";
 const PROP_ANCORA_LEGADA = "ancora_retorno_pos";
 
-function carregarAncorasJogador(player) {
+function carregarAncoras(player) {
+    // Lista COMPARTILHADA: fica no mundo, não no jogador — qualquer
+    // jogador com o Amuleto de Retorno vê e usa as âncoras de todos.
     let lista = [];
     try {
-        const raw = player.getDynamicProperty(PROP_ANCORAS_LISTA);
+        const raw = world.getDynamicProperty(PROP_ANCORAS_LISTA);
         if (raw) {
             const parsed = JSON.parse(raw);
             if (Array.isArray(parsed)) lista = parsed;
@@ -589,44 +591,61 @@ function carregarAncorasJogador(player) {
         reportarErro("ancora:carregar", e);
     }
 
-    // Migração automática do formato antigo (âncora única)
-    try {
-        const legadoRaw = player.getDynamicProperty(PROP_ANCORA_LEGADA);
-        if (legadoRaw) {
-            const legado = JSON.parse(legadoRaw);
-            if (legado && typeof legado.x === "number" && legado.dim) {
-                const bx = Math.floor(legado.x);
-                const by = Math.floor(legado.y) - 1;
-                const bz = Math.floor(legado.z);
-                const jaExiste = lista.some(
-                    (a) => a.dim === legado.dim && a.bx === bx && a.by === by && a.bz === bz
-                );
-                if (!jaExiste) {
-                    lista.push({
-                        nome: proximoNomeAncora(lista),
-                        x: legado.x,
-                        y: legado.y,
-                        z: legado.z,
-                        bx,
-                        by,
-                        bz,
-                        dim: legado.dim
-                    });
-                    salvarAncorasJogador(player, lista);
+    // Migração: âncoras que ainda estavam salvas só no jogador passam
+    // para a lista compartilhada do mundo (uma vez por jogador).
+    if (player) {
+        try {
+            let migrou = false;
+            const antigaRaw = player.getDynamicProperty(PROP_ANCORAS_LISTA);
+            if (antigaRaw) {
+                const antigas = JSON.parse(antigaRaw);
+                if (Array.isArray(antigas)) {
+                    for (const a of antigas) {
+                        const jaExiste = lista.some(
+                            (x) => x.dim === a.dim && x.bx === a.bx && x.by === a.by && x.bz === a.bz
+                        );
+                        if (!jaExiste) { lista.push(a); migrou = true; }
+                    }
                 }
+                player.setDynamicProperty(PROP_ANCORAS_LISTA, undefined);
             }
-            player.setDynamicProperty(PROP_ANCORA_LEGADA, undefined);
+            const legadoRaw = player.getDynamicProperty(PROP_ANCORA_LEGADA);
+            if (legadoRaw) {
+                const legado = JSON.parse(legadoRaw);
+                if (legado && typeof legado.x === "number" && legado.dim) {
+                    const bx = Math.floor(legado.x);
+                    const by = Math.floor(legado.y) - 1;
+                    const bz = Math.floor(legado.z);
+                    const jaExiste = lista.some(
+                        (a) => a.dim === legado.dim && a.bx === bx && a.by === by && a.bz === bz
+                    );
+                    if (!jaExiste) {
+                        lista.push({
+                            nome: proximoNomeAncora(lista),
+                            x: legado.x,
+                            y: legado.y,
+                            z: legado.z,
+                            bx,
+                            by,
+                            bz,
+                            dim: legado.dim
+                        });
+                        migrou = true;
+                    }
+                }
+                player.setDynamicProperty(PROP_ANCORA_LEGADA, undefined);
+            }
+            if (migrou) salvarAncoras(lista);
+        } catch (e) {
+            reportarErro("ancora:migrar", e);
         }
-    } catch (e) {
-        reportarErro("ancora:migrar", e);
     }
-
     return lista;
 }
 
-function salvarAncorasJogador(player, ancoras) {
+function salvarAncoras(ancoras) {
     try {
-        player.setDynamicProperty(PROP_ANCORAS_LISTA, JSON.stringify(ancoras));
+        world.setDynamicProperty(PROP_ANCORAS_LISTA, JSON.stringify(ancoras));
     } catch (e) {
         reportarErro("ancora:salvar", e);
     }
@@ -655,7 +674,7 @@ function teleportarParaAncora(player, ancora) {
 }
 
 function abrirMenuRenomearAncora(player) {
-    const ancoras = carregarAncorasJogador(player);
+    const ancoras = carregarAncoras(player);
     if (ancoras.length === 0) return;
 
     const opcoes = ancoras.map((a) => `${a.nome} (${nomeDimensao(a.dim)}: ${a.bx}, ${a.by}, ${a.bz})`);
@@ -672,22 +691,22 @@ function abrirMenuRenomearAncora(player) {
             player.sendMessage("§c§l[Âncora] §fInforme um nome válido.");
             return;
         }
-        const atualizadas = carregarAncorasJogador(player);
+        const atualizadas = carregarAncoras(player);
         if (!atualizadas[idx]) return;
         const nomeAntigo = atualizadas[idx].nome;
         atualizadas[idx].nome = novoNome;
-        salvarAncorasJogador(player, atualizadas);
+        salvarAncoras(atualizadas);
         player.sendMessage(`§b§l[Âncora] §f"${nomeAntigo}" renomeada para "${novoNome}".`);
     }).catch((e) => reportarErro("ancora:renomear", e));
 }
 
 function abrirMenuRemoverAncora(player) {
-    const ancoras = carregarAncorasJogador(player);
+    const ancoras = carregarAncoras(player);
     if (ancoras.length === 0) return;
 
     const form = new ActionFormData()
         .title("Remover Âncora")
-        .body("Selecione uma âncora para remover da sua lista:");
+        .body("Selecione uma âncora para remover da lista compartilhada:");
 
     for (const a of ancoras) {
         form.button(`§c${a.nome}\n§8${nomeDimensao(a.dim)} (${a.bx}, ${a.by}, ${a.bz})`);
@@ -695,16 +714,16 @@ function abrirMenuRemoverAncora(player) {
 
     form.show(player).then((res) => {
         if (res.canceled) return;
-        const atualizadas = carregarAncorasJogador(player);
+        const atualizadas = carregarAncoras(player);
         const removida = atualizadas.splice(res.selection, 1)[0];
         if (!removida) return;
-        salvarAncorasJogador(player, atualizadas);
+        salvarAncoras(atualizadas);
         player.sendMessage(`§e§l[Âncora] §f"${removida.nome}" removida da lista.`);
     }).catch((e) => reportarErro("ancora:remover_menu", e));
 }
 
 function abrirMenuAncoras(player) {
-    const ancoras = carregarAncorasJogador(player);
+    const ancoras = carregarAncoras(player);
     if (ancoras.length === 0) return;
 
     const form = new ActionFormData()
@@ -722,7 +741,7 @@ function abrirMenuAncoras(player) {
     form.show(player).then((res) => {
         if (res.canceled) return;
         const idx = res.selection;
-        const atuais = carregarAncorasJogador(player);
+        const atuais = carregarAncoras(player);
         if (idx < atuais.length) {
             teleportarParaAncora(player, atuais[idx]);
         } else if (idx === atuais.length) {
@@ -743,7 +762,7 @@ world.afterEvents.playerPlaceBlock.subscribe((event) => {
     const bz = Math.floor(block.location.z);
     const dim = block.dimension.id;
 
-    const ancoras = carregarAncorasJogador(player);
+    const ancoras = carregarAncoras(player);
     const existente = ancoras.find((a) => a.dim === dim && a.bx === bx && a.by === by && a.bz === bz);
     if (!existente) {
         const nome = proximoNomeAncora(ancoras);
@@ -757,7 +776,7 @@ world.afterEvents.playerPlaceBlock.subscribe((event) => {
             bz,
             dim
         });
-        salvarAncorasJogador(player, ancoras);
+        salvarAncoras(ancoras);
         player.sendMessage(`§b§l[Âncora] §f"${nome}" salva em (${bx}, ${by}, ${bz})! (${ancoras.length} ativa(s))`);
     } else {
         player.sendMessage(`§b§l[Âncora] §f"${existente.nome}" confirmada em (${bx}, ${by}, ${bz})!`);
@@ -765,7 +784,7 @@ world.afterEvents.playerPlaceBlock.subscribe((event) => {
     player.runCommandAsync("playsound block.respawn_anchor.charge @s ~ ~ ~ 1 1.2");
 });
 
-// Remove a âncora da lista dos jogadores online quando o bloco é quebrado
+// Remove a âncora da lista COMPARTILHADA quando o bloco é quebrado
 world.afterEvents.playerBreakBlock.subscribe((event) => {
     const { block, brokenBlockPermutation } = event;
     const typeId = brokenBlockPermutation ? brokenBlockPermutation.type.id : block.typeId;
@@ -776,26 +795,25 @@ world.afterEvents.playerBreakBlock.subscribe((event) => {
     const bz = Math.floor(block.location.z);
     const dim = block.dimension.id;
 
-    for (const p of world.getPlayers()) {
-        const ancoras = carregarAncorasJogador(p);
-        const removidas = ancoras.filter((a) => a.dim === dim && a.bx === bx && a.by === by && a.bz === bz);
-        if (removidas.length === 0) continue;
+    const ancoras = carregarAncoras();
+    const removidas = ancoras.filter((a) => a.dim === dim && a.bx === bx && a.by === by && a.bz === bz);
+    if (removidas.length === 0) return;
 
-        const restantes = ancoras.filter((a) => !(a.dim === dim && a.bx === bx && a.by === by && a.bz === bz));
-        salvarAncorasJogador(p, restantes);
-        for (const r of removidas) {
+    const restantes = ancoras.filter((a) => !(a.dim === dim && a.bx === bx && a.by === by && a.bz === bz));
+    salvarAncoras(restantes);
+    for (const r of removidas) {
+        for (const p of world.getPlayers()) {
             p.sendMessage(`§e§l[Âncora] §f"${r.nome}" em (${bx}, ${by}, ${bz}) foi removida.`);
         }
     }
 });
-
 // Teleporta ou abre menu de seleção ao usar o Amuleto de Retorno
 world.afterEvents.itemUse.subscribe((event) => {
     const { source: player, itemStack } = event;
     if (player.typeId !== "minecraft:player") return;
     if (itemStack.typeId !== "calca14:amuleto_retorno") return;
 
-    const ancoras = carregarAncorasJogador(player);
+    const ancoras = carregarAncoras(player);
     if (ancoras.length === 0) {
         player.sendMessage("§c§l[Âncora] §fVocê ainda não colocou nenhuma Âncora de Retorno no mundo!");
         return;
@@ -871,6 +889,139 @@ system.run(() => {
         }
     } catch (e) { reportarErro("carregar_domos", e); }
 });
+
+// ==========================================
+// 6B. DOMOS INICIAIS: 10 domos ao criar o mundo
+// ==========================================
+// Na PRIMEIRA carga do mundo com o addon (mundo novo ou addon
+// adicionado num mundo existente), cria 10 domos de proteção:
+// - 1 perto do spawn (só UM!)
+// - 7 em biomas onde vila nasce (planície, deserto, savana, taiga,
+//   taiga nevada) — aproximação: o script do Bedrock não tem como
+//   localizar vilas de verdade, então sorteia nesses biomas.
+// - 2 em lugar aleatório no mapa.
+// A marca "domos_iniciais_gerados" no mundo garante que só acontece
+// uma vez — recarregar o mundo não cria outros 10.
+// Cada domo é o bloco calca14:domo_protecao colocado no chão e
+// registrado como um domo normal: dá visão noturna, mata monstros e
+// pode ser desativado quebrando o bloco.
+// Chunks longe do spawn podem não estar carregados na primeira carga:
+// os domos pendentes ficam numa fila e são colocados assim que o chunk
+// carregar (quando alguém chegar perto), sem duplicar.
+const PROP_DOMOS_INICIAIS = "domos_iniciais_gerados";
+const PROP_DOMOS_PENDENTES = "domos_iniciais_pendentes";
+const BIOMAS_VILA = ["plains", "desert", "savanna", "taiga", "snowy_plains"];
+
+function sortearPontoDomo(spawn, distMin, distMax) {
+    const ang = Math.random() * Math.PI * 2;
+    const dist = distMin + Math.random() * (distMax - distMin);
+    return {
+        x: Math.floor(spawn.x + Math.cos(ang) * dist),
+        z: Math.floor(spawn.z + Math.sin(ang) * dist)
+    };
+}
+
+function ehBiomaVila(dim, x, z) {
+    // getBiome pode não existir em algumas versões: nesse caso aceita
+    // qualquer bioma em vez de quebrar a geração.
+    try {
+        const bioma = dim.getBiome({ x, y: 64, z });
+        return bioma ? BIOMAS_VILA.includes(bioma.id) : true;
+    } catch (e) {
+        return true;
+    }
+}
+
+function encontrarChaoDomo(dim, x, z) {
+    // Procura o chão de cima para baixo. Se o chunk não estiver
+    // carregado, getBlock devolve undefined -> null (fica pendente).
+    try {
+        for (let y = 320; y > -60; y--) {
+            const b = dim.getBlock({ x, y, z });
+            if (!b) return null;
+            if (b.typeId === "minecraft:water" || b.typeId === "minecraft:lava") return null;
+            if (b.isAir) continue;
+            if (b.typeId === "minecraft:snow_layer" || b.typeId === "minecraft:snow") continue;
+            if (b.typeId.endsWith("_leaves") || b.typeId === "minecraft:leaves" || b.typeId === "minecraft:leaves2") continue;
+            return y + 1;
+        }
+    } catch (e) { return null; }
+    return null;
+}
+
+function colocarDomoInicial(dim, x, y, z) {
+    try {
+        dim.setBlockPermutation({ x, y, z }, BlockPermutation.resolve("calca14:domo_protecao"));
+        const chave = getChaveDomo(dim.id, x, y, z);
+        domosProtecao.set(chave, { dim: dim.id, x, y, z, luzes: [] });
+        salvarDomosPersistidos();
+        return true;
+    } catch (e) {
+        reportarErro("domo_inicial:colocar", e);
+        return false;
+    }
+}
+
+function gerarDomosIniciais() {
+    try {
+        if (world.getDynamicProperty(PROP_DOMOS_INICIAIS)) return;
+        // Marca ANTES de gerar: se algo falhar no meio, a fila de
+        // pendentes (persistida) continua o trabalho depois.
+        world.setDynamicProperty(PROP_DOMOS_INICIAIS, true);
+        const spawn = world.getDefaultSpawnLocation();
+        const tipos = ["spawn", "vila", "vila", "vila", "vila", "vila", "vila", "vila", "aleatorio", "aleatorio"];
+        const escolhidos = [];
+        for (const tipo of tipos) {
+            let ponto = null;
+            for (let tentativa = 0; tentativa < 40 && !ponto; tentativa++) {
+                const cand = tipo === "spawn"
+                    ? sortearPontoDomo(spawn, 20, 100)
+                    : sortearPontoDomo(spawn, 300, 2500);
+                const longe = escolhidos.every((p) => Math.hypot(p.x - cand.x, p.z - cand.z) >= 150);
+                if (longe) ponto = cand;
+            }
+            if (ponto) escolhidos.push({ x: ponto.x, z: ponto.z, tipo });
+        }
+        world.setDynamicProperty(PROP_DOMOS_PENDENTES, JSON.stringify(escolhidos));
+    } catch (e) { reportarErro("domo_inicial:gerar", e); }
+}
+
+// Gera os domos na primeira carga (depois de carregar os domos salvos)
+system.run(() => { gerarDomosIniciais(); });
+
+// Fila de domos pendentes: coloca cada um assim que o chunk carregar
+system.runInterval(() => {
+    try {
+        const raw = world.getDynamicProperty(PROP_DOMOS_PENDENTES);
+        if (!raw) return;
+        const pendentes = JSON.parse(raw);
+        if (!Array.isArray(pendentes) || pendentes.length === 0) return;
+        const dim = world.getDimension("minecraft:overworld");
+        const restantes = [];
+        for (const p of pendentes) {
+            let x = p.x, z = p.z;
+            if (p.tipo === "vila" && !ehBiomaVila(dim, x, z)) {
+                let achou = false;
+                for (let t = 0; t < 8 && !achou; t++) {
+                    const nx = x + Math.floor((Math.random() - 0.5) * 400);
+                    const nz = z + Math.floor((Math.random() - 0.5) * 400);
+                    if (ehBiomaVila(dim, nx, nz)) { x = nx; z = nz; achou = true; }
+                }
+                // Se não achou bioma de vila por perto, coloca mesmo assim.
+            }
+            const y = encontrarChaoDomo(dim, x, z);
+            if (y === null) { restantes.push(p); continue; } // chunk ainda não carregado
+            if (colocarDomoInicial(dim, x, y, z)) {
+                for (const pl of world.getPlayers()) {
+                    pl.sendMessage(`§b§l[Domo] §fDomo de proteção criado em (${x}, ${y}, ${z})!`);
+                }
+            } else {
+                restantes.push(p);
+            }
+        }
+        world.setDynamicProperty(PROP_DOMOS_PENDENTES, JSON.stringify(restantes));
+    } catch (e) { reportarErro("domo_inicial:fila", e); }
+}, 100);
 
 // ==========================================
 // 6A. VISÃO NOTURNA DENTRO DO DOMO (SEM BLOCOS DE LUZ)
