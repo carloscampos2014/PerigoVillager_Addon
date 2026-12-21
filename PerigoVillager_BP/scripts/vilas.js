@@ -16,9 +16,11 @@
 //   terreno é conferido: bioma aceitável (planície, bosque de
 //   cerejeira e vizinhos), chão sem água/lava, desnível pequeno e
 //   nada que pareça construção de jogador/vila vanilla por perto.
-//   Se não servir, tenta pontos alternativos determinísticos da
-//   mesma região (até 6); se nenhum servir, a região é marcada
-//   como rejeitada e nunca mais é tentada.
+//   Se não servir (ex.: candidato no meio do mar), tenta pontos
+//   alternativos determinísticos em espiral pela região (até 24);
+//   o marcador do mapa/HUD sempre aponta para o ponto atual da
+//   fila, e o jogador é avisado no chat quando o ponto muda. Só
+//   depois de esgotar todos os pontos a região é rejeitada.
 // - O registro (vilas construídas + regiões rejeitadas) fica numa
 //   dynamic property do mundo: recarregar o mundo não duplica nem
 //   reconstrói vila nenhuma.
@@ -60,18 +62,30 @@ const BLOCOS_CONSTRUCAO = [
 let reportarErro = () => {};
 
 // Registro em memória, carregado uma vez e salvo a cada mudança.
-let registro = null; // { vilas: [{nome,x,y,z,regiaoX,regiaoZ}], rejeitadas: ["rx,rz"] }
+let registro = null; // { versao, vilas: [{nome,x,y,z,regiaoX,regiaoZ}], rejeitadas: ["rx,rz"], tentativas: {"rx,rz": n} }
 const regioesEmConstrucao = new Set();
 
 function carregarRegistro() {
     if (registro) return registro;
-    registro = { vilas: [], rejeitadas: [] };
+    registro = { versao: 2, vilas: [], rejeitadas: [], tentativas: {} };
     try {
         const raw = world.getDynamicProperty(PROP_VILAS);
         if (raw) {
             const parsed = JSON.parse(raw);
             if (parsed && Array.isArray(parsed.vilas)) registro.vilas = parsed.vilas;
-            if (parsed && Array.isArray(parsed.rejeitadas)) registro.rejeitadas = parsed.rejeitadas;
+            if (parsed && parsed.versao >= 2) {
+                if (Array.isArray(parsed.rejeitadas)) registro.rejeitadas = parsed.rejeitadas;
+                if (parsed.tentativas) registro.tentativas = parsed.tentativas;
+            } else if (parsed) {
+                // Migração 1.4.0 -> 1.4.1: na versão antiga o marcador
+                // podia apontar para um candidato no mar e a região
+                // era rejeitada sem aviso (ou nunca resolvia). Limpa
+                // as rejeitadas para essas regiões tentarem de novo
+                // com a busca em espiral; vilas construídas ficam.
+                registro.rejeitadas = [];
+                registro.tentativas = {};
+                salvarRegistro();
+            }
         }
     } catch (e) { reportarErro("vila:carregar_registro", e); }
     return registro;
@@ -114,6 +128,13 @@ export function vilaConstruidaMaisProxima(player) {
     return melhor;
 }
 
+// Ponto atual da fila de tentativas da região: o marcador do mapa
+// aponta para cá, nunca para um ponto já rejeitado pelo terreno.
+function tentativaAtual(regiaoX, regiaoZ) {
+    const t = carregarRegistro().tentativas[`${regiaoX},${regiaoZ}`];
+    return Number.isInteger(t) && t >= 0 && t < MAX_TENTATIVAS_REGIAO ? t : 0;
+}
+
 // Vila planejada (candidata ainda não gerada) mais próxima, olhando
 // as regiões ao redor do jogador. É o que o mapa mostra para o
 // jogador saber para onde voar — igual aos domos pendentes.
@@ -124,7 +145,7 @@ export function vilaPlanejadaMaisProxima(player) {
     for (let rx = regiaoX - 2; rx <= regiaoX + 2; rx++) {
         for (let rz = regiaoZ - 2; rz <= regiaoZ + 2; rz++) {
             if (regiaoJaResolvida(rx, rz)) continue;
-            const cand = candidataDaRegiao(rx, rz, 0);
+            const cand = candidataDaRegiao(rx, rz, tentativaAtual(rx, rz));
             if (!cand || !longeDeTudo(cand.x, cand.z)) continue;
             const dx = cand.x + 0.5 - player.location.x;
             const dz = cand.z + 0.5 - player.location.z;
@@ -138,7 +159,7 @@ export function vilaPlanejadaMaisProxima(player) {
 // ---------- Terreno ----------
 
 // Altura do chão em (x,z): número (Y do primeiro bloco livre acima do
-// chão), "agua" se a superfície é água/lava, ou null se o chunk não
+// chão, com o id do bloco), "agua" se a superfície é água/lava, ou null se o chunk não
 // está carregado. Ignora copa de árvore, tronco, neve e plantas.
 function alturaChao(dim, x, z) {
     try {
@@ -154,7 +175,12 @@ function alturaChao(dim, x, z) {
                 id === "minecraft:short_grass" || id === "minecraft:tall_grass" ||
                 id === "minecraft:fern" || id === "minecraft:large_fern" ||
                 id.endsWith("_flower") || id === "minecraft:dead_bush") continue;
-            return y + 1;
+            // Plantas do fundo do mar não são chão: sem ignorar, um
+            // kelp alto fazia o oceano parecer terra firme.
+            if (id === "minecraft:kelp" || id === "minecraft:seagrass" ||
+                id === "minecraft:tall_seagrass" || id.includes("coral") ||
+                id === "minecraft:sea_pickle") continue;
+            return { y: y + 1, id };
         }
     } catch (e) { return null; }
     return null;
@@ -193,10 +219,15 @@ function temConstrucaoPerto(dim, cx, baseY, cz) {
 // novo depois) ou { ok:false, motivo:"rejeitar" } se o terreno não
 // serve (parte para o próximo ponto alternativo da região).
 function avaliarTerreno(dim, cx, cz, plano) {
+    // Grade densa sobre toda a pegada da vila (raio 32, passo 8):
+    // terra firme e seca em TODOS os pontos, não só no centro.
     const pontos = [{ x: cx, z: cz }];
-    for (let i = 0; i < 8; i++) {
-        const ang = (i / 8) * Math.PI * 2;
-        pontos.push({ x: cx + Math.round(Math.cos(ang) * 28), z: cz + Math.round(Math.sin(ang) * 28) });
+    for (let dx = -32; dx <= 32; dx += 8) {
+        for (let dz = -32; dz <= 32; dz += 8) {
+            if (dx === 0 && dz === 0) continue;
+            if (Math.hypot(dx, dz) > 34) continue;
+            pontos.push({ x: cx + dx, z: cz + dz });
+        }
     }
     for (const casa of plano.casas) {
         pontos.push({
@@ -206,16 +237,27 @@ function avaliarTerreno(dim, cx, cz, plano) {
     }
     const alturas = [];
     for (const p of pontos) {
-        const y = alturaChao(dim, p.x, p.z);
-        if (y === null) return { ok: false, motivo: "esperar" };
-        if (y === "agua") return { ok: false, motivo: "rejeitar" };
-        alturas.push(y);
+        const chao = alturaChao(dim, p.x, p.z);
+        if (chao === null) return { ok: false, motivo: "esperar" };
+        if (chao === "agua") return { ok: false, motivo: "rejeitar" };
+        // Praia/fundo de rio não é terra firme para vila.
+        if (chao.id === "minecraft:sand" || chao.id === "minecraft:red_sand" ||
+            chao.id === "minecraft:gravel" || chao.id === "minecraft:clay" ||
+            chao.id === "minecraft:ice" || chao.id === "minecraft:packed_ice" ||
+            chao.id === "minecraft:blue_ice" || chao.id === "minecraft:mud") {
+            return { ok: false, motivo: "rejeitar" };
+        }
+        alturas.push(chao.y);
     }
     const ordenadas = [...alturas].sort((a, b) => a - b);
     const baseY = ordenadas[Math.floor(ordenadas.length / 2)];
     const desnivel = ordenadas[ordenadas.length - 1] - ordenadas[0];
     if (desnivel > 4) return { ok: false, motivo: "rejeitar" };
-    if (!biomaAceitavel(dim, cx, cz)) return { ok: false, motivo: "rejeitar" };
+    // Bioma aceitável no centro e nos cantos da pegada (rejeita
+    // oceano, rio e praia mesmo com uma pontinha de terra no meio).
+    for (const [bx, bz] of [[0, 0], [-28, -28], [28, -28], [-28, 28], [28, 28]]) {
+        if (!biomaAceitavel(dim, cx + bx, cz + bz)) return { ok: false, motivo: "rejeitar" };
+    }
     if (temConstrucaoPerto(dim, cx, baseY, cz)) return { ok: false, motivo: "rejeitar" };
     return { ok: true, baseY };
 }
@@ -580,29 +622,35 @@ function nascerMoradores(dim, construtor, nomeVila) {
     return nascidos;
 }
 
-// Tenta gerar a vila de uma região (jogador chegou perto do ponto).
+// Tenta gerar a vila de uma região (jogador chegou perto do ponto
+// atual). Pontos rejeitados pelo terreno avançam a fila e o
+// marcador do mapa passa a apontar para o próximo ponto, com aviso
+// no chat. Ponto com chunk descarregado NÃO aborta a busca (era o
+// bug da vila no mar: o primeiro alternativo longe travava tudo) —
+// ele fica como próximo destino e os demais pontos carregados ainda
+// são avaliados nesta passada.
 function tentarGerarVila(dim, regiaoX, regiaoZ) {
     const chave = `${regiaoX},${regiaoZ}`;
     if (regioesEmConstrucao.has(chave) || regiaoJaResolvida(regiaoX, regiaoZ)) return;
-    for (let tentativa = 0; tentativa < MAX_TENTATIVAS_REGIAO; tentativa++) {
+    const reg = carregarRegistro();
+    let primeiroEsperar = null;
+    let ultimoRejeitado = null;
+    for (let tentativa = tentativaAtual(regiaoX, regiaoZ); tentativa < MAX_TENTATIVAS_REGIAO; tentativa++) {
         const candidata = candidataDaRegiao(regiaoX, regiaoZ, tentativa);
         if (!candidata) return; // região sem vila
-        if (!longeDeTudo(candidata.x, candidata.z)) {
-            if (tentativa === MAX_TENTATIVAS_REGIAO - 1) {
-                carregarRegistro().rejeitadas.push(chave);
-                salvarRegistro();
-            }
-            continue;
-        }
+        if (!longeDeTudo(candidata.x, candidata.z)) { ultimoRejeitado = candidata; continue; }
         const plano = planoDaVila(candidata.semente);
         const avaliacao = avaliarTerreno(dim, candidata.x, candidata.z, plano);
-        if (!avaliacao.ok && avaliacao.motivo === "esperar") return; // chunk faltando: tenta depois
-        if (!avaliacao.ok) continue; // terreno ruim: próximo ponto da região
+        if (!avaliacao.ok && avaliacao.motivo === "esperar") {
+            if (primeiroEsperar === null) primeiroEsperar = tentativa;
+            continue;
+        }
+        if (!avaliacao.ok) { ultimoRejeitado = candidata; continue; }
 
         // Terreno aprovado: registra ANTES de construir para nunca
         // duplicar, mesmo se o mundo fechar no meio da fila.
         regioesEmConstrucao.add(chave);
-        const reg = carregarRegistro();
+        delete reg.tentativas[chave];
         const nome = reg.vilas.some((v) => v.nome === candidata.nome)
             ? `${candidata.nome} ${reg.vilas.length + 1}`
             : candidata.nome;
@@ -623,10 +671,32 @@ function tentarGerarVila(dim, regiaoX, regiaoZ) {
         });
         return;
     }
-    // Nenhum ponto da região serviu: marca rejeitada para não tentar
-    // de novo a cada passada (o mapa para de apontar para cá).
-    carregarRegistro().rejeitadas.push(chave);
+    if (primeiroEsperar !== null) {
+        // Ainda há ponto(s) sem chunk carregado para conferir: o
+        // marcador passa a apontar para o primeiro deles.
+        const anterior = tentativaAtual(regiaoX, regiaoZ);
+        if (primeiroEsperar !== anterior) {
+            reg.tentativas[chave] = primeiroEsperar;
+            salvarRegistro();
+            const proxima = candidataDaRegiao(regiaoX, regiaoZ, primeiroEsperar);
+            if (proxima && ultimoRejeitado) {
+                for (const p of world.getPlayers()) {
+                    p.sendMessage(`§d§l[Vila do Perigo] §fO ponto da ${proxima.nome} não servia (mar/terreno ruim). Novo ponto marcado no mapa: (${proxima.x}, ${proxima.z}) 🌸`);
+                }
+            }
+        }
+        return;
+    }
+    // Todos os 24 pontos conferidos e nenhum serviu: rejeita a
+    // região (o mapa para de apontar para cá) e avisa o jogador.
+    delete reg.tentativas[chave];
+    if (!reg.rejeitadas.includes(chave)) reg.rejeitadas.push(chave);
     salvarRegistro();
+    if (ultimoRejeitado) {
+        for (const p of world.getPlayers()) {
+            p.sendMessage(`§d§l[Vila do Perigo] §fNão achei terra firme para a ${ultimoRejeitado.nome} nesta região — o mapa já aponta para a próxima vila planejada. 🌸`);
+        }
+    }
 }
 
 export function iniciarVilas(opcoes) {
@@ -643,12 +713,13 @@ export function iniciarVilas(opcoes) {
                 for (let rx = regiaoX - 1; rx <= regiaoX + 1; rx++) {
                     for (let rz = regiaoZ - 1; rz <= regiaoZ + 1; rz++) {
                         if (regiaoJaResolvida(rx, rz)) continue;
-                        const cand = candidataDaRegiao(rx, rz, 0);
+                        const cand = candidataDaRegiao(rx, rz, tentativaAtual(rx, rz));
                         if (!cand) continue;
                         const dist = Math.hypot(player.location.x - cand.x, player.location.z - cand.z);
-                        // Perto do ponto original OU de qualquer ponto
-                        // alternativo: a avaliação decide o ponto final.
-                        if (dist <= RAIO_GERACAO_VILA + MAX_TENTATIVAS_REGIAO * 96) {
+                        // Perto do ponto atual da fila (o mesmo que o
+                        // mapa mostra): avalia ele e, se o terreno
+                        // não servir, os próximos pontos carregados.
+                        if (dist <= RAIO_GERACAO_VILA + 50) {
                             tentarGerarVila(dim, rx, rz);
                         }
                     }

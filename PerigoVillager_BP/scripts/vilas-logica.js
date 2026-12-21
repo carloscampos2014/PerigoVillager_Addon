@@ -11,7 +11,7 @@ export const CHANCE_REGIAO_COM_VILA = 0.65;
 export const DISTANCIA_MINIMA_VILAS = 1500;
 export const DISTANCIA_MINIMA_SPAWN = 256;
 export const RAIO_GERACAO_VILA = 110; // jogador a até 110 blocos dispara a tentativa
-export const MAX_TENTATIVAS_REGIAO = 6; // pontos alternativos se o terreno não servir
+export const MAX_TENTATIVAS_REGIAO = 24; // pontos alternativos se o terreno não servir (ex.: candidato no mar)
 
 const NOMES_VILAS = [
     "Vila do Perigo",
@@ -71,9 +71,13 @@ export function candidataDaRegiao(regiaoX, regiaoZ, tentativa = 0) {
     let x = centroX + jitterX;
     let z = centroZ + jitterZ;
     if (tentativa > 0) {
-        const rngTentativa = rngDaSemente(hashRegiao(regiaoX, regiaoZ, tentativa));
-        const ang = rngTentativa() * Math.PI * 2;
-        const dist = 96 * tentativa;
+        // Espiral de ângulo áureo: os pontos alternativos cobrem a
+        // região em todas as direções, cada vez mais longe do ponto
+        // original (112, 158, 194, ... até ~549 blocos na 24ª), para
+        // achar terra firme mesmo se o candidato nasceu no mar.
+        const rngTentativa = rngDaSemente(hashRegiao(regiaoX, regiaoZ, 12345));
+        const ang = rngTentativa() * Math.PI * 2 + tentativa * 2.399963; // ângulo áureo
+        const dist = 112 * Math.sqrt(tentativa);
         x += Math.floor(Math.cos(ang) * dist);
         z += Math.floor(Math.sin(ang) * dist);
     }
