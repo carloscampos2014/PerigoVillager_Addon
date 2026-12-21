@@ -133,3 +133,65 @@ export function rotacionar(lx, lz, rotacao) {
         default: return { x: lx, z: lz };
     }
 }
+
+// ---------- Avaliação de terreno (pura, testável com Node) ----------
+// A 1.4.1 rejeitava TUDO: exigia terra firme e seca em ~70 pontos,
+// desnível <= 4 num raio de 32 e bioma de uma lista curta nos 4
+// cantos. Terreno normal (colina, praia na borda, rio cortando,
+// bioma vizinho no canto) nunca passava. Agora a decisão é por
+// maioria: só rejeita se a maior parte for água, se o desnível for
+// extremo, ou se houver construção de verdade no caminho. O resto a
+// construção resolve com fundação profunda (casas/caminhos).
+const BIOMAS_BLOQUEADOS = [
+    "ocean", "deep_ocean", "frozen_ocean", "deep_frozen_ocean",
+    "cold_ocean", "deep_cold_ocean", "lukewarm_ocean",
+    "deep_lukewarm_ocean", "warm_ocean", "river", "frozen_river",
+    "nether_wastes", "basalt_deltas", "crimson_forest",
+    "warped_forest", "soul_sand_valley", "the_end", "end_highlands",
+    "end_midlands", "end_barrens", "small_end_islands"
+];
+
+export function biomaBloqueado(id) {
+    const limpo = String(id || "").replace(/^minecraft:/, "");
+    return BIOMAS_BLOQUEADOS.includes(limpo) ||
+        limpo.includes("ocean") || limpo.endsWith("_river");
+}
+
+// amostras: lista de null (chunk descarregado), "agua" ou { y, id }.
+// opcoes: { biomaCentro, sinaisConstrucao }.
+// Retorna { ok, baseY, detalhe } ou { ok:false, motivo, detalhe },
+// onde motivo é "esperar" (falta chunk) ou "rejeitar", e detalhe é
+// texto curto para o chat ("agua 80%", "desnivel 18", "bioma river").
+export function avaliarAmostras(amostras, opcoes = {}) {
+    const total = amostras.length;
+    const carregadas = amostras.filter((a) => a !== null);
+    if (total === 0 || carregadas.length < total * 0.6) {
+        return { ok: false, motivo: "esperar", detalhe: "chunk descarregado" };
+    }
+    const aguas = carregadas.filter((a) => a === "agua").length;
+    const pctAgua = Math.round((aguas / carregadas.length) * 100);
+    if (pctAgua > 50) {
+        return { ok: false, motivo: "rejeitar", detalhe: `agua ${pctAgua}%` };
+    }
+    const bioma = opcoes.biomaCentro || "";
+    if (biomaBloqueado(bioma) && pctAgua > 35) {
+        return { ok: false, motivo: "rejeitar", detalhe: `bioma ${String(bioma).replace(/^minecraft:/, "")} agua ${pctAgua}%` };
+    }
+    const alturas = carregadas.filter((a) => a !== "agua").map((a) => a.y).sort((a, b) => a - b);
+    if (alturas.length === 0) {
+        return { ok: false, motivo: "rejeitar", detalhe: `agua ${pctAgua}%` };
+    }
+    const baseY = alturas[Math.floor(alturas.length / 2)];
+    // Desnível "útil" entre os percentis 10 e 90: ignora um pico ou
+    // um buraco isolado na borda; colina normal passa, paredão não.
+    const p10 = alturas[Math.floor(alturas.length * 0.1)];
+    const p90 = alturas[Math.min(alturas.length - 1, Math.floor(alturas.length * 0.9))];
+    const desnivel = p90 - p10;
+    if (desnivel > 16) {
+        return { ok: false, motivo: "rejeitar", detalhe: `desnivel ${desnivel}` };
+    }
+    if ((opcoes.sinaisConstrucao || 0) >= 3) {
+        return { ok: false, motivo: "rejeitar", detalhe: `construcao perto (${opcoes.sinaisConstrucao} sinais)` };
+    }
+    return { ok: true, baseY, detalhe: `agua ${pctAgua}% desnivel ${desnivel}` };
+}
