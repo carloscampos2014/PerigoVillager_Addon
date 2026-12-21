@@ -1,0 +1,659 @@
+// ==========================================
+// VILAS DO PERIGO: vilas de madeira de cerejeira pelo mundo
+// ==========================================
+// Várias vilas espalhadas pelo Overworld, no mesmo espírito dos
+// domos iniciais: nada de worldgen de verdade (o script do Bedrock
+// não coloca estrutura na geração do chunk), e sim construção por
+// script quando um jogador chega perto do ponto sorteado.
+//
+// Como funciona:
+// - O mundo é dividido em regiões de 1792x1792 blocos. Cada região
+//   tem 65% de chance (determinística, pela coordenada da região)
+//   de ter uma vila candidata perto do centro — revisitar nunca
+//   re-rola o sorteio. Regiões vizinhas garantem >= 1536 blocos
+//   entre vilas pela geometria (ver vilas-logica.js).
+// - Quando um jogador chega a até 110 blocos do ponto candidato, o
+//   terreno é conferido: bioma aceitável (planície, bosque de
+//   cerejeira e vizinhos), chão sem água/lava, desnível pequeno e
+//   nada que pareça construção de jogador/vila vanilla por perto.
+//   Se não servir, tenta pontos alternativos determinísticos da
+//   mesma região (até 6); se nenhum servir, a região é marcada
+//   como rejeitada e nunca mais é tentada.
+// - O registro (vilas construídas + regiões rejeitadas) fica numa
+//   dynamic property do mundo: recarregar o mundo não duplica nem
+//   reconstrói vila nenhuma.
+// - A vila é construída bloco a bloco via código (sem template
+//   .mcstructure): praça central, caminhos de cascalho, postes com
+//   lamparina, cerejeiras decorativas e 5 a 9 casas de 4 modelos
+//   (pequena, com varanda, lojinha do Perigo e torre de observação),
+//   todas de madeira de cerejeira, viradas para a praça. Um Perigo
+//   mora em cada casa (a lojinha tem dois), com as trocas baratas
+//   de sempre.
+// - Os blocos são colocados numa fila (400 por tick) para não travar
+//   o jogo de uma vez; os Perigos nascem no fim da construção.
+// - O Mapa dos Domos mostra as vilas construídas e a vila planejada
+//   mais próxima (ainda não gerada), igual aos domos pendentes.
+
+import { world, system, BlockPermutation } from "@minecraft/server";
+import {
+    candidataDaRegiao,
+    planoDaVila,
+    regiaoDe,
+    rngDaSemente,
+    rotacionar,
+    DISTANCIA_MINIMA_SPAWN,
+    DISTANCIA_MINIMA_VILAS,
+    MAX_TENTATIVAS_REGIAO,
+    RAIO_GERACAO_VILA
+} from "./vilas-logica.js";
+
+const PROP_VILAS = "vilas_perigo_registro";
+const BIOMAS_ACEITOS = [
+    "plains", "sunflower_plains", "cherry_grove", "meadow",
+    "forest", "birch_forest", "flower_forest", "savanna", "taiga"
+];
+const BLOCOS_CONSTRUCAO = [
+    "chest", "barrel", "furnace", "crafting_table", "bed", "_door",
+    "shulker", "beacon", "enchanting_table", "anvil", "brewing_stand"
+];
+
+let reportarErro = () => {};
+
+// Registro em memória, carregado uma vez e salvo a cada mudança.
+let registro = null; // { vilas: [{nome,x,y,z,regiaoX,regiaoZ}], rejeitadas: ["rx,rz"] }
+const regioesEmConstrucao = new Set();
+
+function carregarRegistro() {
+    if (registro) return registro;
+    registro = { vilas: [], rejeitadas: [] };
+    try {
+        const raw = world.getDynamicProperty(PROP_VILAS);
+        if (raw) {
+            const parsed = JSON.parse(raw);
+            if (parsed && Array.isArray(parsed.vilas)) registro.vilas = parsed.vilas;
+            if (parsed && Array.isArray(parsed.rejeitadas)) registro.rejeitadas = parsed.rejeitadas;
+        }
+    } catch (e) { reportarErro("vila:carregar_registro", e); }
+    return registro;
+}
+
+function salvarRegistro() {
+    try {
+        world.setDynamicProperty(PROP_VILAS, JSON.stringify(registro));
+    } catch (e) { reportarErro("vila:salvar_registro", e); }
+}
+
+export function listarVilas() {
+    return carregarRegistro().vilas;
+}
+
+function regiaoJaResolvida(regiaoX, regiaoZ) {
+    const reg = carregarRegistro();
+    if (reg.rejeitadas.includes(`${regiaoX},${regiaoZ}`)) return true;
+    return reg.vilas.some((v) => v.regiaoX === regiaoX && v.regiaoZ === regiaoZ);
+}
+
+function longeDeTudo(x, z) {
+    const spawn = world.getDefaultSpawnLocation();
+    if (Math.hypot(x - spawn.x, z - spawn.z) < DISTANCIA_MINIMA_SPAWN) return false;
+    return carregarRegistro().vilas.every(
+        (v) => Math.hypot(x - v.x, z - v.z) >= DISTANCIA_MINIMA_VILAS
+    );
+}
+
+// Vila construída mais próxima do jogador (para HUD/mapa).
+export function vilaConstruidaMaisProxima(player) {
+    if (player.dimension.id !== "minecraft:overworld") return null;
+    let melhor = null;
+    for (const vila of listarVilas()) {
+        const dx = vila.x + 0.5 - player.location.x;
+        const dz = vila.z + 0.5 - player.location.z;
+        const dist = Math.floor(Math.hypot(dx, dz));
+        if (!melhor || dist < melhor.dist) melhor = { vila, dist, dx, dz };
+    }
+    return melhor;
+}
+
+// Vila planejada (candidata ainda não gerada) mais próxima, olhando
+// as regiões ao redor do jogador. É o que o mapa mostra para o
+// jogador saber para onde voar — igual aos domos pendentes.
+export function vilaPlanejadaMaisProxima(player) {
+    if (player.dimension.id !== "minecraft:overworld") return null;
+    const { regiaoX, regiaoZ } = regiaoDe(player.location.x, player.location.z);
+    let melhor = null;
+    for (let rx = regiaoX - 2; rx <= regiaoX + 2; rx++) {
+        for (let rz = regiaoZ - 2; rz <= regiaoZ + 2; rz++) {
+            if (regiaoJaResolvida(rx, rz)) continue;
+            const cand = candidataDaRegiao(rx, rz, 0);
+            if (!cand || !longeDeTudo(cand.x, cand.z)) continue;
+            const dx = cand.x + 0.5 - player.location.x;
+            const dz = cand.z + 0.5 - player.location.z;
+            const dist = Math.floor(Math.hypot(dx, dz));
+            if (!melhor || dist < melhor.dist) melhor = { candidata: cand, dist, dx, dz };
+        }
+    }
+    return melhor;
+}
+
+// ---------- Terreno ----------
+
+// Altura do chão em (x,z): número (Y do primeiro bloco livre acima do
+// chão), "agua" se a superfície é água/lava, ou null se o chunk não
+// está carregado. Ignora copa de árvore, tronco, neve e plantas.
+function alturaChao(dim, x, z) {
+    try {
+        for (let y = 320; y > -60; y--) {
+            const b = dim.getBlock({ x, y, z });
+            if (!b) return null;
+            if (b.isAir) continue;
+            const id = b.typeId;
+            if (id === "minecraft:water" || id === "minecraft:lava") return "agua";
+            if (id.endsWith("_leaves") || id.endsWith("_log") || id.endsWith("_wood")) continue;
+            if (id === "minecraft:snow_layer" || id === "minecraft:snow") continue;
+            if (id.endsWith("_sapling") || id === "minecraft:pink_petals" ||
+                id === "minecraft:short_grass" || id === "minecraft:tall_grass" ||
+                id === "minecraft:fern" || id === "minecraft:large_fern" ||
+                id.endsWith("_flower") || id === "minecraft:dead_bush") continue;
+            return y + 1;
+        }
+    } catch (e) { return null; }
+    return null;
+}
+
+function biomaAceitavel(dim, x, z) {
+    try {
+        const bioma = dim.getBiome({ x, y: 64, z });
+        if (!bioma) return true; // sem API de bioma: o terreno decide
+        const id = String(bioma.id).replace(/^minecraft:/, "");
+        return BIOMAS_ACEITOS.includes(id);
+    } catch (e) {
+        return true;
+    }
+}
+
+// Procura sinal de construção (jogador ou vila vanilla) na área da
+// vila, para não construir por cima de ninguém. Amostragem esparsa.
+function temConstrucaoPerto(dim, cx, baseY, cz) {
+    for (let dx = -32; dx <= 32; dx += 2) {
+        for (let dz = -32; dz <= 32; dz += 2) {
+            for (let dy = 0; dy <= 6; dy += 2) {
+                try {
+                    const b = dim.getBlock({ x: cx + dx, y: baseY + dy, z: cz + dz });
+                    if (!b) continue;
+                    if (BLOCOS_CONSTRUCAO.some((s) => b.typeId.includes(s))) return true;
+                } catch (e) { /* chunk na borda: ignora */ }
+            }
+        }
+    }
+    return false;
+}
+
+// Avalia um ponto candidato. Retorna { ok, baseY } se serve,
+// { ok:false, motivo:"esperar" } se falta chunk carregado (tenta de
+// novo depois) ou { ok:false, motivo:"rejeitar" } se o terreno não
+// serve (parte para o próximo ponto alternativo da região).
+function avaliarTerreno(dim, cx, cz, plano) {
+    const pontos = [{ x: cx, z: cz }];
+    for (let i = 0; i < 8; i++) {
+        const ang = (i / 8) * Math.PI * 2;
+        pontos.push({ x: cx + Math.round(Math.cos(ang) * 28), z: cz + Math.round(Math.sin(ang) * 28) });
+    }
+    for (const casa of plano.casas) {
+        pontos.push({
+            x: cx + Math.round(Math.cos(casa.angulo) * casa.raio),
+            z: cz + Math.round(Math.sin(casa.angulo) * casa.raio)
+        });
+    }
+    const alturas = [];
+    for (const p of pontos) {
+        const y = alturaChao(dim, p.x, p.z);
+        if (y === null) return { ok: false, motivo: "esperar" };
+        if (y === "agua") return { ok: false, motivo: "rejeitar" };
+        alturas.push(y);
+    }
+    const ordenadas = [...alturas].sort((a, b) => a - b);
+    const baseY = ordenadas[Math.floor(ordenadas.length / 2)];
+    const desnivel = ordenadas[ordenadas.length - 1] - ordenadas[0];
+    if (desnivel > 4) return { ok: false, motivo: "rejeitar" };
+    if (!biomaAceitavel(dim, cx, cz)) return { ok: false, motivo: "rejeitar" };
+    if (temConstrucaoPerto(dim, cx, baseY, cz)) return { ok: false, motivo: "rejeitar" };
+    return { ok: true, baseY };
+}
+
+// ---------- Construção (bloco a bloco) ----------
+
+// Coletor de blocos: último bloco colocado numa posição vence
+// (caminho primeiro, casa por cima). A fila é aplicada aos poucos.
+class Construtor {
+    constructor(dim) {
+        this.dim = dim;
+        this.blocos = new Map(); // "x,y,z" -> [x,y,z,id,estados]
+        this.nascimentos = [];   // posições dos Perigos moradores
+    }
+    por(x, y, z, id, estados) {
+        this.blocos.set(`${x},${y},${z}`, [x, y, z, id, estados]);
+    }
+    caixa(x1, y1, z1, x2, y2, z2, id, estados) {
+        for (let x = Math.min(x1, x2); x <= Math.max(x1, x2); x++)
+            for (let y = Math.min(y1, y2); y <= Math.max(y1, y2); y++)
+                for (let z = Math.min(z1, z2); z <= Math.max(z1, z2); z++)
+                    this.por(x, y, z, id, estados);
+    }
+    aplicar(aoTerminar) {
+        const fila = [...this.blocos.values()];
+        let i = 0;
+        const passo = () => {
+            const fim = Math.min(i + 400, fila.length);
+            for (; i < fim; i++) {
+                const [x, y, z, id, estados] = fila[i];
+                try {
+                    const bloco = this.dim.getBlock({ x, y, z });
+                    if (!bloco) continue; // chunk descarregou no meio: pula
+                    if (estados) {
+                        try {
+                            bloco.setPermutation(BlockPermutation.resolve(id, estados));
+                            continue;
+                        } catch (e) { /* estado não existe nesta versão: cai para o bloco puro */ }
+                    }
+                    bloco.setType(id);
+                } catch (e) { /* bloco individual falhou: a vila continua */ }
+            }
+            if (i < fila.length) {
+                system.runTimeout(passo, 1);
+            } else {
+                aoTerminar();
+            }
+        };
+        passo();
+    }
+}
+
+const TABUA = "minecraft:cherry_planks";
+const TRONCO = "minecraft:cherry_log";
+const TRONCO_DESCASCADO = "minecraft:stripped_cherry_log";
+const ESCADA = "minecraft:cherry_stairs";
+const LAJE = "minecraft:cherry_slab";
+const CERCA = "minecraft:cherry_fence";
+const FOLHAS = "minecraft:cherry_leaves";
+const VIDRO = "minecraft:glass_pane";
+
+// Direção de escada (weirdo_direction) para cada frente local:
+// frente -Z local; a escada do telhado sobe em direção à cumeeira.
+function escadaPara(rotacao, lado) {
+    // lado: "frente" (z mínimo local) sobe para +Z local;
+    //       "fundo" (z máximo local) sobe para -Z local.
+    // weirdo_direction: 0=leste(+X) 1=oeste(-X) 2=sul(+Z) 3=norte(-Z)
+    const base = lado === "frente" ? 2 : 3;
+    const ordem = [3, 0, 2, 1]; // norte -> leste -> sul -> oeste (giro horário visto de cima)
+    const idx = ordem.indexOf(base);
+    return { weirdo_direction: ordem[(idx + rotacao) % 4], upside_down_bit: false };
+}
+
+function portaPara(rotacao) {
+    // direction da porta: 0=leste 1=sul 2=oeste 3=norte (aproximado;
+    // se a versão discordar, o fallback coloca a porta pura).
+    return [3, 0, 1, 2][rotacao % 4];
+}
+
+// Constrói uma casa centrada em (cx, baseY, cz), frente virada para
+// a praça conforme `rotacao`. Coordenadas locais: frente = -Z.
+function construirCasa(c, modelo, cx, baseY, cz, rotacao, rng) {
+    const P = (lx, ly, lz, id, estados) => {
+        const r = rotacionar(lx, lz, rotacao);
+        c.por(cx + r.x, baseY + ly, cz + r.z, id, estados);
+    };
+    const caixaLocal = (x1, y1, z1, x2, y2, z2, id, estados) => {
+        for (let lx = Math.min(x1, x2); lx <= Math.max(x1, x2); lx++)
+            for (let ly = Math.min(y1, y2); ly <= Math.max(y1, y2); ly++)
+                for (let lz = Math.min(z1, z2); lz <= Math.max(z1, z2); lz++)
+                    P(lx, ly, lz, id, estados);
+    };
+
+    const dims = {
+        pequena: { w: 5, d: 5, h: 3 },
+        varanda: { w: 7, d: 6, h: 3 },
+        loja: { w: 7, d: 6, h: 3 },
+        torre: { w: 5, d: 5, h: 8 }
+    }[modelo];
+    const hx = Math.floor(dims.w / 2);
+    const hzMin = -Math.floor(dims.d / 2);
+    const hzMax = hzMin + dims.d - 1;
+    const h = dims.h;
+
+    // Fundação: preenche embaixo do piso para a casa não flutuar em
+    // desnível pequeno, e limpa o volume da casa (árvore, planta).
+    caixaLocal(-hx, -4, hzMin, hx, -1, hzMax, "minecraft:dirt");
+    caixaLocal(-hx - 1, 0, hzMin - 1, hx + 1, h + 3, hzMax + 1, "minecraft:air");
+    // Piso de tábua de cerejeira
+    caixaLocal(-hx, 0, hzMin, hx, 0, hzMax, TABUA);
+
+    // Paredes: tábua, com troncos nos cantos
+    for (let ly = 1; ly <= h; ly++) {
+        for (let lx = -hx; lx <= hx; lx++) {
+            P(lx, ly, hzMin, TABUA);
+            P(lx, ly, hzMax, TABUA);
+        }
+        for (let lz = hzMin; lz <= hzMax; lz++) {
+            P(-hx, ly, lz, TABUA);
+            P(hx, ly, lz, TABUA);
+        }
+    }
+    for (const [lx, lz] of [[-hx, hzMin], [hx, hzMin], [-hx, hzMax], [hx, hzMax]]) {
+        caixaLocal(lx, 0, lz, lx, h, lz, TRONCO, { pillar_axis: "y" });
+    }
+
+    // Janelas de vidro nas laterais e no fundo
+    const yJanela = modelo === "torre" ? [3, 6] : [2];
+    for (const ly of yJanela) {
+        P(-hx, ly, 0, VIDRO);
+        P(hx, ly, 0, VIDRO);
+        if (modelo !== "pequena") P(0, ly, hzMax, VIDRO);
+    }
+
+    // Porta na frente (a loja é aberta, com balcão)
+    if (modelo === "loja") {
+        caixaLocal(-2, 1, hzMin, 2, 2, hzMin, "minecraft:air");
+        caixaLocal(-2, 1, hzMin, 2, 1, hzMin, CERCA); // balcão
+        // Toldo de lã rosa sobre a frente
+        caixaLocal(-hx, h + 1, hzMin - 1, hx, h + 1, hzMin - 1, "minecraft:pink_wool");
+        P(-hx, h, hzMin - 1, CERCA);
+        P(hx, h, hzMin - 1, CERCA);
+    } else {
+        P(0, 1, hzMin, "minecraft:cherry_door",
+            { direction: portaPara(rotacao), door_hinge_bit: false, open_bit: false, upper_block_bit: false });
+        P(0, 2, hzMin, "minecraft:cherry_door",
+            { direction: portaPara(rotacao), door_hinge_bit: false, open_bit: false, upper_block_bit: true });
+        P(-1, 2, hzMin, VIDRO);
+        P(1, 2, hzMin, VIDRO);
+    }
+
+    // Varanda: deck, postes de cerca e cobertura de laje na frente
+    if (modelo === "varanda") {
+        caixaLocal(-hx, 0, hzMin - 2, hx, 0, hzMin - 1, TABUA);
+        caixaLocal(-hx, -2, hzMin - 2, hx, -1, hzMin - 1, "minecraft:dirt");
+        for (const lx of [-hx, hx]) caixaLocal(lx, 1, hzMin - 2, lx, h, hzMin - 2, CERCA);
+        caixaLocal(-hx - 1, h + 1, hzMin - 3, hx + 1, h + 1, hzMin - 1, LAJE);
+        P(0, h, hzMin - 2, "minecraft:lantern", { hanging_bit: true });
+    }
+
+    // Telhado de duas águas (escadas de cerejeira) + cumeeira de laje.
+    // Na torre, o telhado é uma pirâmide sobre a varanda do topo.
+    if (modelo === "torre") {
+        // Piso do topo + grade da varanda
+        caixaLocal(-hx, h + 1, hzMin, hx, h + 1, hzMax, TABUA);
+        for (let lx = -hx - 1; lx <= hx + 1; lx++) {
+            P(lx, h + 2, hzMin - 1, CERCA);
+            P(lx, h + 2, hzMax + 1, CERCA);
+        }
+        for (let lz = hzMin - 1; lz <= hzMax + 1; lz++) {
+            P(-hx - 1, h + 2, lz, CERCA);
+            P(hx + 1, h + 2, lz, CERCA);
+        }
+        for (const [lx, lz] of [[-hx - 1, hzMin - 1], [hx + 1, hzMin - 1], [-hx - 1, hzMax + 1], [hx + 1, hzMax + 1]]) {
+            P(lx, h + 3, lz, "minecraft:lantern", { hanging_bit: false });
+        }
+        // Pirâmide de lajes/escadas
+        caixaLocal(-hx, h + 4, hzMin, hx, h + 4, hzMax, LAJE);
+        caixaLocal(-hx + 1, h + 5, hzMin + 1, hx - 1, h + 5, hzMax - 1, ESCADA);
+        P(0, h + 6, 0, TRONCO_DESCASCADO, { pillar_axis: "y" });
+        P(0, h + 7, 0, "minecraft:lantern", { hanging_bit: false });
+        // Escada interna até o topo
+        for (let ly = 1; ly <= h + 1; ly++) {
+            P(hx - 1, ly, hzMax - 1, "minecraft:ladder", { facing_direction: 4 });
+        }
+        caixaLocal(hx - 1, h + 1, hzMax - 1, hx - 1, h + 1, hzMax - 1, "minecraft:air");
+    } else {
+        for (let lx = -hx - 1; lx <= hx + 1; lx++) {
+            P(lx, h + 1, hzMin - 1, ESCADA, escadaPara(rotacao, "frente"));
+            P(lx, h + 1, hzMax + 1, ESCADA, escadaPara(rotacao, "fundo"));
+            P(lx, h + 2, hzMin, ESCADA, escadaPara(rotacao, "frente"));
+            P(lx, h + 2, hzMax, ESCADA, escadaPara(rotacao, "fundo"));
+        }
+        // Fecha as empenas (triângulos laterais) com tábua
+        for (const lx of [-hx, hx]) {
+            for (let lz = hzMin; lz <= hzMax; lz++) P(lx, h + 1, lz, TABUA);
+            const meio = Math.floor((hzMin + hzMax) / 2);
+            for (let lz = hzMin + 1; lz <= hzMax - 1; lz++) P(lx, h + 2, lz, TABUA);
+            P(lx, h + 3, meio, TABUA);
+        }
+        // Cumeeira
+        const meio = Math.floor((hzMin + hzMax) / 2);
+        caixaLocal(-hx - 1, h + 3, meio, hx + 1, h + 3, meio, LAJE);
+        if (dims.d >= 6) {
+            caixaLocal(-hx - 1, h + 3, meio + 1, hx + 1, h + 3, meio + 1, LAJE);
+        }
+    }
+
+    // Interior: cama de lã rosa, lamparina, móvel conforme o modelo
+    P(-hx + 1, 1, hzMax - 1, "minecraft:pink_wool");
+    P(-hx + 1, 1, hzMax - 2, "minecraft:white_wool");
+    P(0, h, 0, "minecraft:lantern", { hanging_bit: true });
+    if (modelo === "loja") {
+        P(hx - 1, 1, hzMax - 1, "minecraft:barrel", { pillar_axis: "y" });
+        P(hx - 1, 2, hzMax - 1, "minecraft:barrel", { pillar_axis: "y" });
+        P(-hx + 1, 1, hzMin + 1, "minecraft:chest");
+        P(hx - 1, 1, hzMin + 1, "minecraft:crafting_table");
+    } else if (modelo !== "torre") {
+        P(hx - 1, 1, hzMax - 1, rng() < 0.5 ? "minecraft:bookshelf" : "minecraft:crafting_table");
+    }
+
+    // Pétalas rosas na frente da casa
+    for (let i = 0; i < 4; i++) {
+        const lx = Math.floor((rng() * 2 - 1) * hx);
+        // No chão (ly 0 = sobre o terreno); na varanda, sobre o deck.
+        P(lx, modelo === "varanda" ? 1 : 0, hzMin - 1 - Math.floor(rng() * 2), "minecraft:pink_petals");
+    }
+
+    // Morador(es): um Perigo por casa, dois na lojinha
+    const moradores = modelo === "loja" ? 2 : 1;
+    for (let i = 0; i < moradores; i++) {
+        const r = rotacionar(i === 0 ? 0 : 1, 0, rotacao);
+        c.nascimentos.push({ x: cx + r.x + 0.5, y: baseY + 1, z: cz + r.z + 0.5 });
+    }
+    // Ponto da porta (para o caminho até a praça)
+    const porta = rotacionar(0, hzMin - 1, rotacao);
+    return { portaX: cx + porta.x, portaZ: cz + porta.z };
+}
+
+function construirCerejeira(c, x, baseY, z, rng) {
+    const altura = 4 + Math.floor(rng() * 2);
+    c.caixa(x, baseY - 2, z, x, baseY - 1, z, "minecraft:dirt");
+    c.caixa(x, baseY, z, x, baseY + altura - 1, z, TRONCO, { pillar_axis: "y" });
+    for (let dy = -2; dy <= 0; dy++) {
+        const raio = dy === 0 ? 1 : 2;
+        for (let dx = -raio; dx <= raio; dx++) {
+            for (let dz = -raio; dz <= raio; dz++) {
+                if (dx === 0 && dz === 0 && dy < 0) continue;
+                if (Math.abs(dx) === raio && Math.abs(dz) === raio && rng() < 0.6) continue;
+                c.por(x + dx, baseY + altura + dy, z + dz, FOLHAS, { persistent_bit: true });
+            }
+        }
+    }
+    c.por(x, baseY + altura + 1, z, FOLHAS, { persistent_bit: true });
+    for (let i = 0; i < 5; i++) {
+        c.por(x + Math.floor((rng() * 2 - 1) * 3), baseY, z + Math.floor((rng() * 2 - 1) * 3),
+            "minecraft:pink_petals");
+    }
+}
+
+function construirPoste(c, x, baseY, z) {
+    c.por(x, baseY, z, CERCA);
+    c.por(x, baseY + 1, z, CERCA);
+    c.por(x, baseY + 2, z, "minecraft:lantern", { hanging_bit: false });
+}
+
+// Caminho de cascalho (2 de largura) da praça até a porta da casa,
+// nivelado no baseY da vila.
+function construirCaminho(c, x1, z1, x2, z2, baseY, rng) {
+    const passos = Math.max(Math.abs(x2 - x1), Math.abs(z2 - z1));
+    for (let i = 0; i <= passos; i++) {
+        const t = passos === 0 ? 0 : i / passos;
+        const x = Math.round(x1 + (x2 - x1) * t);
+        const z = Math.round(z1 + (z2 - z1) * t);
+        for (const [dx, dz] of [[0, 0], [1, 0], [0, 1]]) {
+            c.caixa(x + dx, baseY - 3, z + dz, x + dx, baseY - 2, z + dz, "minecraft:dirt");
+            c.por(x + dx, baseY - 1, z + dz, rng() < 0.7 ? "minecraft:gravel" : "minecraft:grass_path");
+            c.por(x + dx, baseY, z + dz, "minecraft:air");
+            c.por(x + dx, baseY + 1, z + dz, "minecraft:air");
+        }
+    }
+}
+
+function construirVila(dim, candidata, baseY) {
+    const plano = planoDaVila(candidata.semente);
+    const rng = rngDaSemente(candidata.semente ^ 0x9e3779b9);
+    const c = new Construtor(dim);
+    const cx = candidata.x;
+    const cz = candidata.z;
+
+    // Praça central: disco de cascalho com fonte de tronco de cerejeira
+    for (let dx = -6; dx <= 6; dx++) {
+        for (let dz = -6; dz <= 6; dz++) {
+            if (dx * dx + dz * dz > 42) continue;
+            c.caixa(cx + dx, baseY - 3, cz + dz, cx + dx, baseY - 2, cz + dz, "minecraft:dirt");
+            c.por(cx + dx, baseY - 1, cz + dz, rng() < 0.75 ? "minecraft:gravel" : TABUA);
+            c.por(cx + dx, baseY, cz + dz, "minecraft:air");
+            c.por(cx + dx, baseY + 1, cz + dz, "minecraft:air");
+        }
+    }
+    // Fonte: anel de tronco descascado com água e lamparina no meio
+    for (let dx = -1; dx <= 1; dx++) {
+        for (let dz = -1; dz <= 1; dz++) {
+            if (dx === 0 && dz === 0) continue;
+            c.por(cx + dx, baseY, cz + dz, TRONCO_DESCASCADO, { pillar_axis: "y" });
+        }
+    }
+    c.por(cx, baseY, cz, "minecraft:water");
+    c.por(cx, baseY + 1, cz, CERCA);
+    c.por(cx, baseY + 2, cz, "minecraft:lantern", { hanging_bit: false });
+    for (const [dx, dz] of [[-6, -6], [6, -6], [-6, 6], [6, 6]]) {
+        construirPoste(c, cx + dx, baseY, cz + dz);
+    }
+
+    // Cerejeiras decorativas entre as casas (antes das casas, para a
+    // limpeza do volume da casa não deixar folha dentro dela)
+    for (let i = 0; i < plano.casas.length; i++) {
+        const ang = plano.casas[i].angulo + Math.PI / plano.casas.length;
+        const raio = 14 + Math.floor(rng() * 6);
+        construirCerejeira(c,
+            cx + Math.round(Math.cos(ang) * raio), baseY,
+            cz + Math.round(Math.sin(ang) * raio), rng);
+    }
+
+    // Caminhos primeiro, casas por cima: assim o caminho nunca apaga
+    // a porta/parede da casa (último bloco na posição vence).
+    const posicoes = plano.casas.map((casa) => ({
+        casa,
+        hx: cx + Math.round(Math.cos(casa.angulo) * casa.raio),
+        hz: cz + Math.round(Math.sin(casa.angulo) * casa.raio)
+    }));
+    for (const { casa, hx, hz } of posicoes) {
+        const profundidade = casa.modelo === "pequena" || casa.modelo === "torre" ? 5 : 6;
+        const porta = rotacionar(0, -Math.floor(profundidade / 2) - 1, casa.rotacao);
+        construirCaminho(c,
+            cx + Math.round(Math.cos(casa.angulo) * 5),
+            cz + Math.round(Math.sin(casa.angulo) * 5),
+            hx + porta.x, hz + porta.z, baseY, rng);
+        // Poste no meio do caminho
+        construirPoste(c,
+            cx + Math.round(Math.cos(casa.angulo) * (casa.raio / 2)) + 2,
+            baseY,
+            cz + Math.round(Math.sin(casa.angulo) * (casa.raio / 2)));
+    }
+    for (const { casa, hx, hz } of posicoes) {
+        construirCasa(c, casa.modelo, hx, baseY, hz, casa.rotacao, rng);
+    }
+
+    return c;
+}
+
+function nascerMoradores(dim, construtor, nomeVila) {
+    let nascidos = 0;
+    for (const pos of construtor.nascimentos) {
+        try {
+            const perigo = dim.spawnEntity("perigo:villager", pos);
+            try { perigo.nameTag = "Perigo"; } catch (e) {}
+            try { perigo.addTag("vila_perigo"); } catch (e) {}
+            nascidos++;
+        } catch (e) { reportarErro("vila:nascer_perigo", e); }
+    }
+    return nascidos;
+}
+
+// Tenta gerar a vila de uma região (jogador chegou perto do ponto).
+function tentarGerarVila(dim, regiaoX, regiaoZ) {
+    const chave = `${regiaoX},${regiaoZ}`;
+    if (regioesEmConstrucao.has(chave) || regiaoJaResolvida(regiaoX, regiaoZ)) return;
+    for (let tentativa = 0; tentativa < MAX_TENTATIVAS_REGIAO; tentativa++) {
+        const candidata = candidataDaRegiao(regiaoX, regiaoZ, tentativa);
+        if (!candidata) return; // região sem vila
+        if (!longeDeTudo(candidata.x, candidata.z)) {
+            if (tentativa === MAX_TENTATIVAS_REGIAO - 1) {
+                carregarRegistro().rejeitadas.push(chave);
+                salvarRegistro();
+            }
+            continue;
+        }
+        const plano = planoDaVila(candidata.semente);
+        const avaliacao = avaliarTerreno(dim, candidata.x, candidata.z, plano);
+        if (!avaliacao.ok && avaliacao.motivo === "esperar") return; // chunk faltando: tenta depois
+        if (!avaliacao.ok) continue; // terreno ruim: próximo ponto da região
+
+        // Terreno aprovado: registra ANTES de construir para nunca
+        // duplicar, mesmo se o mundo fechar no meio da fila.
+        regioesEmConstrucao.add(chave);
+        const reg = carregarRegistro();
+        const nome = reg.vilas.some((v) => v.nome === candidata.nome)
+            ? `${candidata.nome} ${reg.vilas.length + 1}`
+            : candidata.nome;
+        const vila = {
+            nome, x: candidata.x, y: avaliacao.baseY, z: candidata.z,
+            regiaoX, regiaoZ
+        };
+        reg.vilas.push(vila);
+        salvarRegistro();
+
+        const construtor = construirVila(dim, candidata, avaliacao.baseY);
+        construtor.aplicar(() => {
+            regioesEmConstrucao.delete(chave);
+            const moradores = nascerMoradores(dim, construtor, nome);
+            for (const p of world.getPlayers()) {
+                p.sendMessage(`§d§l[Vila do Perigo] §f${nome} construída em (${vila.x}, ${vila.y}, ${vila.z}) — ${moradores} Perigos morando lá, tudo caiu do caminhão! 🌸`);
+            }
+        });
+        return;
+    }
+    // Nenhum ponto da região serviu: marca rejeitada para não tentar
+    // de novo a cada passada (o mapa para de apontar para cá).
+    carregarRegistro().rejeitadas.push(chave);
+    salvarRegistro();
+}
+
+export function iniciarVilas(opcoes) {
+    reportarErro = (opcoes && opcoes.reportarErro) || (() => {});
+    carregarRegistro();
+    // Mesmo padrão da fila de domos pendentes: checagem periódica,
+    // sem depender de evento de chunk (que a API não expõe aqui).
+    system.runInterval(() => {
+        try {
+            const dim = world.getDimension("minecraft:overworld");
+            for (const player of world.getPlayers()) {
+                if (!player.isValid() || player.dimension.id !== "minecraft:overworld") continue;
+                const { regiaoX, regiaoZ } = regiaoDe(player.location.x, player.location.z);
+                for (let rx = regiaoX - 1; rx <= regiaoX + 1; rx++) {
+                    for (let rz = regiaoZ - 1; rz <= regiaoZ + 1; rz++) {
+                        if (regiaoJaResolvida(rx, rz)) continue;
+                        const cand = candidataDaRegiao(rx, rz, 0);
+                        if (!cand) continue;
+                        const dist = Math.hypot(player.location.x - cand.x, player.location.z - cand.z);
+                        // Perto do ponto original OU de qualquer ponto
+                        // alternativo: a avaliação decide o ponto final.
+                        if (dist <= RAIO_GERACAO_VILA + MAX_TENTATIVAS_REGIAO * 96) {
+                            tentarGerarVila(dim, rx, rz);
+                        }
+                    }
+                }
+            }
+        } catch (e) { reportarErro("vila:loop", e); }
+    }, 100);
+}
