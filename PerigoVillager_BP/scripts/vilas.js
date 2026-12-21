@@ -12,15 +12,21 @@
 //   de ter uma vila candidata perto do centro — revisitar nunca
 //   re-rola o sorteio. Regiões vizinhas garantem >= 1536 blocos
 //   entre vilas pela geometria (ver vilas-logica.js).
-// - Quando um jogador chega a até 110 blocos do ponto candidato, o
-//   terreno é conferido por maioria (1.4.2) e por lote (1.4.3):
-//   só rejeita se a maior parte for água, se mais de 25% dos lotes
-//   das casas (ou a praça) estiverem na água, se o desnível for
-//   extremo ou se houver construção de verdade no caminho; o piso
-//   nasce acima da superfície da água amostrada, e colina, praia
-//   na borda e rio cortando a pegada a fundação profunda resolve. O
-//   motivo de cada rejeição vai para o chat (agua N%, desnivel N,
-//   bioma X) para dar para diagnosticar em jogo.
+// - Quando um jogador chega a até 110 blocos do ponto candidato, a
+//   vila GERA o próprio terreno (1.4.4): plataforma de terra de
+//   raio 42 com borda em rampa (ilha, se o ponto cair na água),
+//   grama por cima e limpeza de água/árvore acima dela. Água,
+//   bioma e lote molhado não rejeitam mais; só construção de
+//   verdade no caminho (não atropelar o jogador) e paredão
+//   extremo deslocam o ponto, com o motivo no chat.
+// - O ponto de cada região mistura um sal sorteado por mundo
+//   (1.4.4, dynamic property): mundos diferentes têm vilas em
+//   lugares diferentes. Mundo que já tinha registro antes da
+//   1.4.4 fica com sal 0 (lugares legados), para o marcador e as
+//   vilas já planejadas não mudarem de lugar no meio do caminho.
+// - Vila construída antes da 1.4.4 que estiver inundada é
+//   reconstruída com plataforma quando um jogador chega perto
+//   (só ela; vila antiga em terra firme não é tocada).
 //   Se não servir (ex.: candidato no meio do mar), tenta pontos
 //   alternativos determinísticos em espiral pela região (até 24);
 //   o marcador do mapa/HUD sempre aponta para o ponto atual da
@@ -46,7 +52,9 @@ import {
     avaliarAmostras,
     candidataDaRegiao,
     planoDaVila,
+    planoPlataforma,
     planoTelhado,
+    profundidadePlataforma,
     regiaoDe,
     rngDaSemente,
     rotacionar,
@@ -57,6 +65,7 @@ import {
 } from "./vilas-logica.js";
 
 const PROP_VILAS = "vilas_perigo_registro";
+const PROP_SAL = "vilas_perigo_sal_mundo";
 // Sinais de construção (jogador ou vila vanilla). IDs exatos ou
 // sufixos seguros: "bed" como substring casava com bedrock e
 // rejeitava terreno normal (bug da 1.4.1).
@@ -77,27 +86,41 @@ function ehSinalConstrucao(id) {
 let reportarErro = () => {};
 
 // Registro em memória, carregado uma vez e salvo a cada mudança.
-let registro = null; // { versao, vilas: [{nome,x,y,z,regiaoX,regiaoZ}], rejeitadas: ["rx,rz"], tentativas: {"rx,rz": n} }
+let registro = null; // { versao, vilas: [{nome,x,y,z,regiaoX,regiaoZ,terraformada,semente}], rejeitadas: ["rx,rz"], tentativas: {"rx,rz": n} }
+let salMundo = 0; // sal por mundo (1.4.4); 0 = legado
 const regioesEmConstrucao = new Set();
+const vilasReconstruindo = new Set();
+
+// Sal do mundo: sorteado e guardado na primeira carga de um mundo
+// novo. Se o mundo já tinha registro de vila (pré-1.4.4), fica 0
+// para sempre: os pontos planejados/marcados não mudam de lugar.
+function carregarSal(tinhaRegistro) {
+    try {
+        const salvo = world.getDynamicProperty(PROP_SAL);
+        if (typeof salvo === "number") { salMundo = salvo; return; }
+        salMundo = tinhaRegistro ? 0 : 1 + Math.floor(Math.random() * 2000000000);
+        world.setDynamicProperty(PROP_SAL, salMundo);
+    } catch (e) { salMundo = 0; }
+}
 
 function carregarRegistro() {
     if (registro) return registro;
-    registro = { versao: 3, vilas: [], rejeitadas: [], tentativas: {} };
+    registro = { versao: 4, vilas: [], rejeitadas: [], tentativas: {} };
     try {
         const raw = world.getDynamicProperty(PROP_VILAS);
+        carregarSal(!!raw);
         if (raw) {
             const parsed = JSON.parse(raw);
             if (parsed && Array.isArray(parsed.vilas)) registro.vilas = parsed.vilas;
-            if (parsed && parsed.versao >= 3) {
+            if (parsed && parsed.versao >= 4) {
                 if (Array.isArray(parsed.rejeitadas)) registro.rejeitadas = parsed.rejeitadas;
                 if (parsed.tentativas) registro.tentativas = parsed.tentativas;
             } else if (parsed) {
-                // Migração -> 1.4.2: nas versões antigas o marcador
-                // podia apontar para o mar (1.4.0) e a checagem de
-                // terreno rejeitava praticamente tudo (1.4.1). Limpa
-                // rejeitadas/tentativas para essas regiões tentarem
-                // de novo com a avaliação por maioria; vilas já
-                // construídas ficam.
+                // Migração -> 1.4.4: limpa rejeitadas/tentativas
+                // (a terraplanagem constrói onde antes rejeitava:
+                // mar, lago, lote molhado); vilas já construídas
+                // ficam, e a inundada é reconstruída ao chegar
+                // perto (ver verificarVilasInundadas).
                 registro.rejeitadas = [];
                 registro.tentativas = {};
                 salvarRegistro();
@@ -161,7 +184,7 @@ export function vilaPlanejadaMaisProxima(player) {
     for (let rx = regiaoX - 2; rx <= regiaoX + 2; rx++) {
         for (let rz = regiaoZ - 2; rz <= regiaoZ + 2; rz++) {
             if (regiaoJaResolvida(rx, rz)) continue;
-            const cand = candidataDaRegiao(rx, rz, tentativaAtual(rx, rz));
+            const cand = candidataDaRegiao(rx, rz, tentativaAtual(rx, rz), salMundo);
             if (!cand || !longeDeTudo(cand.x, cand.z)) continue;
             const dx = cand.x + 0.5 - player.location.x;
             const dz = cand.z + 0.5 - player.location.z;
@@ -302,7 +325,8 @@ function avaliarTerreno(dim, cx, cz, plano) {
     const previa = avaliarAmostras(amostras, {
         biomaCentro: biomaDoCentro(dim, cx, cz),
         amostrasCasas,
-        amostrasPraca
+        amostrasPraca,
+        terraformar: true // 1.4.4: gera o terreno, não procura terra perfeita
     });
     if (!previa.ok) return previa;
     // Só varre construção se o terreno em si já passou.
@@ -323,8 +347,11 @@ class Construtor {
         this.blocos = new Map(); // "x,y,z" -> [x,y,z,id,estados]
         this.nascimentos = [];   // posições dos Perigos moradores
     }
-    por(x, y, z, id, estados) {
-        this.blocos.set(`${x},${y},${z}`, [x, y, z, id, estados]);
+    por(x, y, z, id, estados, condicional) {
+        // condicional "preencher": só coloca se o bloco atual não
+        // for chão sólido natural (plataforma em terra não
+        // reescreve o que já está certo; na água preenche tudo).
+        this.blocos.set(`${x},${y},${z}`, [x, y, z, id, estados, condicional]);
     }
     caixa(x1, y1, z1, x2, y2, z2, id, estados) {
         for (let x = Math.min(x1, x2); x <= Math.max(x1, x2); x++)
@@ -337,8 +364,8 @@ class Construtor {
         let rodadasEspera = 0;
         const passo = () => {
             const pendentes = [];
-            const lote = fila.splice(0, 400);
-            for (const [x, y, z, id, estados] of lote) {
+            const lote = fila.splice(0, 2000); // plataforma tem dezenas de milhares de blocos condicionais
+            for (const [x, y, z, id, estados, condicional] of lote) {
                 try {
                     const bloco = this.dim.getBlock({ x, y, z });
                     if (!bloco) {
@@ -346,9 +373,11 @@ class Construtor {
                         // deixava buraco em telhado/parede): ele volta
                         // para a fila e é tentado de novo quando o
                         // chunk recarregar.
-                        pendentes.push([x, y, z, id, estados]);
+                        pendentes.push([x, y, z, id, estados, condicional]);
                         continue;
                     }
+                    if (bloco.typeId === id) continue; // já está certo
+                    if (condicional === "preencher" && ehChaoSolido(bloco.typeId)) continue;
                     if (estados) {
                         try {
                             bloco.setPermutation(BlockPermutation.resolve(id, estados));
@@ -604,12 +633,62 @@ function construirCaminho(c, x1, z1, x2, z2, baseY, rng) {
     }
 }
 
-function construirVila(dim, candidata, baseY) {
+// Chão sólido natural: a plataforma não precisa reescrever.
+const CHAO_SOLIDO = new Set([
+    "minecraft:dirt", "minecraft:grass_block", "minecraft:stone",
+    "minecraft:deepslate", "minecraft:sand", "minecraft:red_sand",
+    "minecraft:gravel", "minecraft:clay", "minecraft:coarse_dirt",
+    "minecraft:podzol", "minecraft:mycelium", "minecraft:moss_block",
+    "minecraft:dirt_path", "minecraft:grass_path", "minecraft:sandstone",
+    "minecraft:terracotta", "minecraft:bedrock", "minecraft:obsidian",
+    "minecraft:packed_ice", "minecraft:blue_ice", "minecraft:snow"
+]);
+function ehChaoSolido(id) {
+    return CHAO_SOLIDO.has(id) || id.endsWith("_terracotta") ||
+        id.endsWith("_stone") || id.includes("deepslate");
+}
+
+// Plataforma de terreno da vila (1.4.4): disco de raio 42 com
+// núcleo plano e borda em rampa (planoPlataforma), grama por
+// cima, terra/pedra embaixo e limpeza de água/árvore acima do
+// núcleo. Na água vira ilha: o fundo desce em cone
+// (profundidadePlataforma). Tudo condicional: bloco que já é
+// chão sólido (ou já é ar, na limpeza) não é reescrito — em
+// terra firme a plataforma quase só apara o relevo; na água
+// preenche a ilha inteira. Praça/caminhos/casas são colocados
+// depois e vencem onde encostam.
+function construirPlataforma(c, cx, baseY, cz, ilha) {
+    for (const col of planoPlataforma()) {
+        const x = cx + col.dx;
+        const z = cz + col.dz;
+        const topoY = baseY + col.topo;
+        const profundidade = profundidadePlataforma(col.dist, ilha);
+        for (let y = topoY - profundidade; y < topoY; y++) {
+            c.por(x, y, z,
+                y < topoY - 4 ? "minecraft:stone" : "minecraft:dirt",
+                undefined, "preencher");
+        }
+        c.por(x, topoY, z, "minecraft:grass_block", undefined, "preencher");
+        // Limpa o que estiver acima do núcleo (árvore, água rasa,
+        // encosta): as casas têm limpeza própria, isto é para a
+        // praça/caminhos/gramado nascerem livres.
+        if (col.dist <= 36) {
+            for (let y = baseY; y <= baseY + 8; y++) {
+                c.por(x, y, z, "minecraft:air");
+            }
+        }
+    }
+}
+
+function construirVila(dim, candidata, baseY, ilha = false) {
     const plano = planoDaVila(candidata.semente);
     const rng = rngDaSemente(candidata.semente ^ 0x9e3779b9);
     const c = new Construtor(dim);
     const cx = candidata.x;
     const cz = candidata.z;
+
+    // Terreno primeiro: a vila sempre senta em terra gerada.
+    construirPlataforma(c, cx, baseY, cz, ilha);
 
     // Praça central: disco de cascalho com fonte de tronco de cerejeira
     for (let dx = -6; dx <= 6; dx++) {
@@ -702,7 +781,7 @@ function tentarGerarVila(dim, regiaoX, regiaoZ) {
     let ultimoMotivo = "";
     const motivos = {};
     for (let tentativa = tentativaAtual(regiaoX, regiaoZ); tentativa < MAX_TENTATIVAS_REGIAO; tentativa++) {
-        const candidata = candidataDaRegiao(regiaoX, regiaoZ, tentativa);
+        const candidata = candidataDaRegiao(regiaoX, regiaoZ, tentativa, salMundo);
         if (!candidata) return; // região sem vila
         if (!longeDeTudo(candidata.x, candidata.z)) {
             ultimoRejeitado = candidata;
@@ -732,12 +811,12 @@ function tentarGerarVila(dim, regiaoX, regiaoZ) {
             : candidata.nome;
         const vila = {
             nome, x: candidata.x, y: avaliacao.baseY, z: candidata.z,
-            regiaoX, regiaoZ
+            regiaoX, regiaoZ, terraformada: true, semente: candidata.semente
         };
         reg.vilas.push(vila);
         salvarRegistro();
 
-        const construtor = construirVila(dim, candidata, avaliacao.baseY);
+        const construtor = construirVila(dim, candidata, avaliacao.baseY, avaliacao.ilha);
         construtor.aplicar(() => {
             regioesEmConstrucao.delete(chave);
             const moradores = nascerMoradores(dim, construtor, nome);
@@ -754,7 +833,7 @@ function tentarGerarVila(dim, regiaoX, regiaoZ) {
         if (primeiroEsperar !== anterior) {
             reg.tentativas[chave] = primeiroEsperar;
             salvarRegistro();
-            const proxima = candidataDaRegiao(regiaoX, regiaoZ, primeiroEsperar);
+            const proxima = candidataDaRegiao(regiaoX, regiaoZ, primeiroEsperar, salMundo);
             if (proxima && ultimoRejeitado) {
                 for (const p of world.getPlayers()) {
                     p.sendMessage(`§d§l[Vila do Perigo] §fO ponto da ${proxima.nome} não servia (${ultimoMotivo}). Novo ponto marcado no mapa: (${proxima.x}, ${proxima.z}) 🌸`);
@@ -776,6 +855,75 @@ function tentarGerarVila(dim, regiaoX, regiaoZ) {
     }
 }
 
+// Recuperação da vila inundada (pré-1.4.4): se uma vila antiga
+// estiver com água na altura do piso, reconstrói a MESMA vila
+// (mesmo ponto, mesma semente) sobre plataforma/ilha quando um
+// jogador chega perto. Vila antiga em terra firme só ganha a
+// marca e nunca é tocada — nada de atropelar construção do
+// jogador fora da pegada da própria vila inundada.
+function verificarVilasInundadas(dim, player) {
+    const reg = carregarRegistro();
+    for (const vila of reg.vilas) {
+        if (vila.terraformada) continue;
+        const chave = `${vila.regiaoX},${vila.regiaoZ}`;
+        if (vilasReconstruindo.has(chave)) continue;
+        if (Math.hypot(player.location.x - vila.x, player.location.z - vila.z) > 160) continue;
+        // Amostra anéis ao redor da praça: água com superfície na
+        // altura do piso (ou acima) = vila inundada.
+        let carregadas = 0, molhadas = 0, nivelAgua = -Infinity;
+        for (const raio of [10, 16, 22]) {
+            for (let i = 0; i < 8; i++) {
+                const ang = (i / 8) * Math.PI * 2;
+                const a = alturaChao(dim,
+                    vila.x + Math.round(Math.cos(ang) * raio),
+                    vila.z + Math.round(Math.sin(ang) * raio));
+                if (!a) continue;
+                carregadas++;
+                if (a.agua) {
+                    nivelAgua = Math.max(nivelAgua, a.y);
+                    if (a.y >= vila.y) molhadas++;
+                }
+            }
+        }
+        if (carregadas < 12) continue; // chunk ainda carregando
+        if (molhadas / carregadas <= 0.3) {
+            vila.terraformada = true; // terra firme: não mexe
+            salvarRegistro();
+            continue;
+        }
+        vilasReconstruindo.add(chave);
+        const baseY = Math.max(vila.y, nivelAgua + 2);
+        vila.y = baseY;
+        vila.terraformada = true; // marca antes: não reconstrói 2x
+        salvarRegistro();
+        for (const p of world.getPlayers()) {
+            p.sendMessage(`§d§l[Vila do Perigo] §fA ${vila.nome} estava inundada — reconstruindo com terreno gerado (ilha/plataforma) 🌸`);
+        }
+        // Moradores antigos saem para não duplicar com os novos.
+        try {
+            for (const e of dim.getEntities({
+                type: "perigo:villager",
+                location: { x: vila.x, y: baseY, z: vila.z },
+                maxDistance: 48
+            })) {
+                try { e.remove(); } catch (err) {}
+            }
+        } catch (e) { /* sem API de entidades: moradores duplicam, vila fica */ }
+        const semente = Number.isInteger(vila.semente)
+            ? vila.semente
+            : candidataDaRegiao(vila.regiaoX, vila.regiaoZ, 0, 0).semente;
+        const construtor = construirVila(dim,
+            { x: vila.x, z: vila.z, semente }, baseY, true);
+        construtor.aplicar(() => {
+            vilasReconstruindo.delete(chave);
+            const moradores = nascerMoradores(dim, construtor, vila.nome);
+            for (const p of world.getPlayers()) {
+                p.sendMessage(`§d§l[Vila do Perigo] §f${vila.nome} reconstruída em terra firme (${vila.x}, ${vila.y}, ${vila.z}) — ${moradores} Perigos de volta, sem inundação! 🌸`);
+            }
+        });
+    }
+}
+
 export function iniciarVilas(opcoes) {
     reportarErro = (opcoes && opcoes.reportarErro) || (() => {});
     carregarRegistro();
@@ -786,11 +934,12 @@ export function iniciarVilas(opcoes) {
             const dim = world.getDimension("minecraft:overworld");
             for (const player of world.getPlayers()) {
                 if (!player.isValid() || player.dimension.id !== "minecraft:overworld") continue;
+                verificarVilasInundadas(dim, player);
                 const { regiaoX, regiaoZ } = regiaoDe(player.location.x, player.location.z);
                 for (let rx = regiaoX - 1; rx <= regiaoX + 1; rx++) {
                     for (let rz = regiaoZ - 1; rz <= regiaoZ + 1; rz++) {
                         if (regiaoJaResolvida(rx, rz)) continue;
-                        const cand = candidataDaRegiao(rx, rz, tentativaAtual(rx, rz));
+                        const cand = candidataDaRegiao(rx, rz, tentativaAtual(rx, rz), salMundo);
                         if (!cand) continue;
                         const dist = Math.hypot(player.location.x - cand.x, player.location.z - cand.z);
                         // Perto do ponto atual da fila (o mesmo que o
