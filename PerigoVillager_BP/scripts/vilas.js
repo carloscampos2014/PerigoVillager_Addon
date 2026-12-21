@@ -13,9 +13,12 @@
 //   re-rola o sorteio. Regiões vizinhas garantem >= 1536 blocos
 //   entre vilas pela geometria (ver vilas-logica.js).
 // - Quando um jogador chega a até 110 blocos do ponto candidato, o
-//   terreno é conferido: bioma aceitável (planície, bosque de
-//   cerejeira e vizinhos), chão sem água/lava, desnível pequeno e
-//   nada que pareça construção de jogador/vila vanilla por perto.
+//   terreno é conferido por maioria (1.4.2): só rejeita se a maior
+//   parte for água, se o desnível for extremo ou se houver
+//   construção de verdade no caminho; colina, praia na borda e rio
+//   cortando a pegada a fundação profunda das casas resolve. O
+//   motivo de cada rejeição vai para o chat (agua N%, desnivel N,
+//   bioma X) para dar para diagnosticar em jogo.
 //   Se não servir (ex.: candidato no meio do mar), tenta pontos
 //   alternativos determinísticos em espiral pela região (até 24);
 //   o marcador do mapa/HUD sempre aponta para o ponto atual da
@@ -38,6 +41,7 @@
 
 import { world, system, BlockPermutation } from "@minecraft/server";
 import {
+    avaliarAmostras,
     candidataDaRegiao,
     planoDaVila,
     regiaoDe,
@@ -50,14 +54,22 @@ import {
 } from "./vilas-logica.js";
 
 const PROP_VILAS = "vilas_perigo_registro";
-const BIOMAS_ACEITOS = [
-    "plains", "sunflower_plains", "cherry_grove", "meadow",
-    "forest", "birch_forest", "flower_forest", "savanna", "taiga"
-];
-const BLOCOS_CONSTRUCAO = [
-    "chest", "barrel", "furnace", "crafting_table", "bed", "_door",
-    "shulker", "beacon", "enchanting_table", "anvil", "brewing_stand"
-];
+// Sinais de construção (jogador ou vila vanilla). IDs exatos ou
+// sufixos seguros: "bed" como substring casava com bedrock e
+// rejeitava terreno normal (bug da 1.4.1).
+const BLOCOS_CONSTRUCAO_EXATOS = new Set([
+    "minecraft:chest", "minecraft:trapped_chest", "minecraft:barrel",
+    "minecraft:furnace", "minecraft:blast_furnace", "minecraft:smoker",
+    "minecraft:crafting_table", "minecraft:beacon",
+    "minecraft:enchanting_table", "minecraft:anvil",
+    "minecraft:chipped_anvil", "minecraft:damaged_anvil",
+    "minecraft:brewing_stand", "minecraft:bed"
+]);
+function ehSinalConstrucao(id) {
+    return BLOCOS_CONSTRUCAO_EXATOS.has(id) ||
+        id.endsWith("_bed") || id.endsWith("_door") ||
+        id.includes("shulker_box");
+}
 
 let reportarErro = () => {};
 
@@ -67,21 +79,22 @@ const regioesEmConstrucao = new Set();
 
 function carregarRegistro() {
     if (registro) return registro;
-    registro = { versao: 2, vilas: [], rejeitadas: [], tentativas: {} };
+    registro = { versao: 3, vilas: [], rejeitadas: [], tentativas: {} };
     try {
         const raw = world.getDynamicProperty(PROP_VILAS);
         if (raw) {
             const parsed = JSON.parse(raw);
             if (parsed && Array.isArray(parsed.vilas)) registro.vilas = parsed.vilas;
-            if (parsed && parsed.versao >= 2) {
+            if (parsed && parsed.versao >= 3) {
                 if (Array.isArray(parsed.rejeitadas)) registro.rejeitadas = parsed.rejeitadas;
                 if (parsed.tentativas) registro.tentativas = parsed.tentativas;
             } else if (parsed) {
-                // Migração 1.4.0 -> 1.4.1: na versão antiga o marcador
-                // podia apontar para um candidato no mar e a região
-                // era rejeitada sem aviso (ou nunca resolvia). Limpa
-                // as rejeitadas para essas regiões tentarem de novo
-                // com a busca em espiral; vilas construídas ficam.
+                // Migração -> 1.4.2: nas versões antigas o marcador
+                // podia apontar para o mar (1.4.0) e a checagem de
+                // terreno rejeitava praticamente tudo (1.4.1). Limpa
+                // rejeitadas/tentativas para essas regiões tentarem
+                // de novo com a avaliação por maioria; vilas já
+                // construídas ficam.
                 registro.rejeitadas = [];
                 registro.tentativas = {};
                 salvarRegistro();
@@ -158,69 +171,101 @@ export function vilaPlanejadaMaisProxima(player) {
 
 // ---------- Terreno ----------
 
-// Altura do chão em (x,z): número (Y do primeiro bloco livre acima do
-// chão, com o id do bloco), "agua" se a superfície é água/lava, ou null se o chunk não
-// está carregado. Ignora copa de árvore, tronco, neve e plantas.
+// Vegetação e coisas que não são chão: a amostragem atravessa tudo
+// isso e mede o solo embaixo. Na 1.4.1 flor/bambu/cacto contavam
+// como chão alto e o desnível explodia em terreno normal.
+const VEGETACAO_EXATA = new Set([
+    "minecraft:short_grass", "minecraft:tall_grass", "minecraft:grass",
+    "minecraft:fern", "minecraft:large_fern", "minecraft:dead_bush",
+    "minecraft:pink_petals", "minecraft:snow_layer", "minecraft:kelp",
+    "minecraft:seagrass", "minecraft:tall_seagrass",
+    "minecraft:sea_pickle", "minecraft:lily_pad",
+    "minecraft:sugar_cane", "minecraft:cactus", "minecraft:bamboo",
+    "minecraft:bamboo_sapling", "minecraft:vine", "minecraft:glow_lichen",
+    "minecraft:moss_carpet", "minecraft:pale_moss_carpet",
+    "minecraft:hanging_roots", "minecraft:spore_blossom",
+    "minecraft:sweet_berry_bush", "minecraft:torchflower",
+    "minecraft:pitcher_plant", "minecraft:sunflower", "minecraft:lilac",
+    "minecraft:rose_bush", "minecraft:peony", "minecraft:poppy",
+    "minecraft:dandelion", "minecraft:blue_orchid", "minecraft:allium",
+    "minecraft:azure_bluet", "minecraft:oxeye_daisy",
+    "minecraft:cornflower", "minecraft:lily_of_the_valley",
+    "minecraft:wither_rose", "minecraft:crimson_fungus",
+    "minecraft:warped_fungus", "minecraft:nether_sprouts",
+    "minecraft:twisting_vines", "minecraft:weeping_vines",
+    "minecraft:big_dripleaf", "minecraft:small_dripleaf",
+    "minecraft:azalea", "minecraft:flowering_azalea",
+    "minecraft:mangrove_propagule", "minecraft:brown_mushroom",
+    "minecraft:red_mushroom", "minecraft:structure_void"
+]);
+function ehVegetacao(id) {
+    return VEGETACAO_EXATA.has(id) ||
+        id.endsWith("_leaves") || id.endsWith("_log") ||
+        id.endsWith("_wood") || id.endsWith("_stem") ||
+        id.endsWith("_hyphae") || id.endsWith("_sapling") ||
+        id.endsWith("_flower") || id.endsWith("_tulip") ||
+        id.endsWith("_roots") || id.endsWith("_sprouts") ||
+        id.includes("coral") || id.includes("cave_vines");
+}
+
+// Altura do chão em (x,z): { y, id } (Y do primeiro bloco livre
+// acima do solo), "agua" se a superfície é água/lava, ou null se o
+// chunk não está carregado. Começa do bloco mais alto da coluna
+// (getTopmostBlock) em vez de varrer de y=320 — 320 está fora do
+// limite do mundo e getBlock ali pode lançar erro.
 function alturaChao(dim, x, z) {
     try {
-        for (let y = 320; y > -60; y--) {
+        let topoY = 319;
+        try {
+            const topo = dim.getTopmostBlock({ x, z });
+            if (!topo) return null; // chunk descarregado
+            topoY = Math.min(319, topo.location.y);
+        } catch (e) { /* sem getTopmostBlock: varre de 319 */ }
+        for (let y = topoY; y > -60; y--) {
             const b = dim.getBlock({ x, y, z });
             if (!b) return null;
             if (b.isAir) continue;
             const id = b.typeId;
             if (id === "minecraft:water" || id === "minecraft:lava") return "agua";
-            if (id.endsWith("_leaves") || id.endsWith("_log") || id.endsWith("_wood")) continue;
-            if (id === "minecraft:snow_layer" || id === "minecraft:snow") continue;
-            if (id.endsWith("_sapling") || id === "minecraft:pink_petals" ||
-                id === "minecraft:short_grass" || id === "minecraft:tall_grass" ||
-                id === "minecraft:fern" || id === "minecraft:large_fern" ||
-                id.endsWith("_flower") || id === "minecraft:dead_bush") continue;
-            // Plantas do fundo do mar não são chão: sem ignorar, um
-            // kelp alto fazia o oceano parecer terra firme.
-            if (id === "minecraft:kelp" || id === "minecraft:seagrass" ||
-                id === "minecraft:tall_seagrass" || id.includes("coral") ||
-                id === "minecraft:sea_pickle") continue;
+            if (ehVegetacao(id)) continue;
             return { y: y + 1, id };
         }
     } catch (e) { return null; }
     return null;
 }
 
-function biomaAceitavel(dim, x, z) {
+function biomaDoCentro(dim, x, z) {
     try {
         const bioma = dim.getBiome({ x, y: 64, z });
-        if (!bioma) return true; // sem API de bioma: o terreno decide
-        const id = String(bioma.id).replace(/^minecraft:/, "");
-        return BIOMAS_ACEITOS.includes(id);
+        return bioma ? String(bioma.id) : "";
     } catch (e) {
-        return true;
+        return ""; // sem API de bioma: o terreno decide
     }
 }
 
-// Procura sinal de construção (jogador ou vila vanilla) na área da
-// vila, para não construir por cima de ninguém. Amostragem esparsa.
-function temConstrucaoPerto(dim, cx, baseY, cz) {
+// Conta sinais de construção (jogador ou vila vanilla) na área da
+// vila, para não construir por cima de ninguém. Um sinal isolado
+// (baú de ruína, cama de iglu) não bloqueia; vários, sim.
+function contarSinaisConstrucao(dim, cx, baseY, cz) {
+    let sinais = 0;
     for (let dx = -32; dx <= 32; dx += 2) {
         for (let dz = -32; dz <= 32; dz += 2) {
-            for (let dy = 0; dy <= 6; dy += 2) {
+            for (let dy = -1; dy <= 6; dy += 2) {
                 try {
                     const b = dim.getBlock({ x: cx + dx, y: baseY + dy, z: cz + dz });
-                    if (!b) continue;
-                    if (BLOCOS_CONSTRUCAO.some((s) => b.typeId.includes(s))) return true;
+                    if (b && ehSinalConstrucao(b.typeId)) sinais++;
                 } catch (e) { /* chunk na borda: ignora */ }
             }
         }
     }
-    return false;
+    return sinais;
 }
 
-// Avalia um ponto candidato. Retorna { ok, baseY } se serve,
-// { ok:false, motivo:"esperar" } se falta chunk carregado (tenta de
-// novo depois) ou { ok:false, motivo:"rejeitar" } se o terreno não
-// serve (parte para o próximo ponto alternativo da região).
+// Avalia um ponto candidato por maioria (ver avaliarAmostras em
+// vilas-logica.js). Retorna { ok, baseY, detalhe } ou
+// { ok:false, motivo:"esperar"|"rejeitar", detalhe } — o detalhe
+// vai para o chat para o jogador saber por que o ponto mudou.
 function avaliarTerreno(dim, cx, cz, plano) {
-    // Grade densa sobre toda a pegada da vila (raio 32, passo 8):
-    // terra firme e seca em TODOS os pontos, não só no centro.
     const pontos = [{ x: cx, z: cz }];
     for (let dx = -32; dx <= 32; dx += 8) {
         for (let dz = -32; dz <= 32; dz += 8) {
@@ -235,31 +280,15 @@ function avaliarTerreno(dim, cx, cz, plano) {
             z: cz + Math.round(Math.sin(casa.angulo) * casa.raio)
         });
     }
-    const alturas = [];
-    for (const p of pontos) {
-        const chao = alturaChao(dim, p.x, p.z);
-        if (chao === null) return { ok: false, motivo: "esperar" };
-        if (chao === "agua") return { ok: false, motivo: "rejeitar" };
-        // Praia/fundo de rio não é terra firme para vila.
-        if (chao.id === "minecraft:sand" || chao.id === "minecraft:red_sand" ||
-            chao.id === "minecraft:gravel" || chao.id === "minecraft:clay" ||
-            chao.id === "minecraft:ice" || chao.id === "minecraft:packed_ice" ||
-            chao.id === "minecraft:blue_ice" || chao.id === "minecraft:mud") {
-            return { ok: false, motivo: "rejeitar" };
-        }
-        alturas.push(chao.y);
+    const amostras = pontos.map((p) => alturaChao(dim, p.x, p.z));
+    const previa = avaliarAmostras(amostras, { biomaCentro: biomaDoCentro(dim, cx, cz) });
+    if (!previa.ok) return previa;
+    // Só varre construção se o terreno em si já passou.
+    const sinais = contarSinaisConstrucao(dim, cx, previa.baseY, cz);
+    if (sinais >= 3) {
+        return { ok: false, motivo: "rejeitar", detalhe: `construcao perto (${sinais} sinais)` };
     }
-    const ordenadas = [...alturas].sort((a, b) => a - b);
-    const baseY = ordenadas[Math.floor(ordenadas.length / 2)];
-    const desnivel = ordenadas[ordenadas.length - 1] - ordenadas[0];
-    if (desnivel > 4) return { ok: false, motivo: "rejeitar" };
-    // Bioma aceitável no centro e nos cantos da pegada (rejeita
-    // oceano, rio e praia mesmo com uma pontinha de terra no meio).
-    for (const [bx, bz] of [[0, 0], [-28, -28], [28, -28], [-28, 28], [28, 28]]) {
-        if (!biomaAceitavel(dim, cx + bx, cz + bz)) return { ok: false, motivo: "rejeitar" };
-    }
-    if (temConstrucaoPerto(dim, cx, baseY, cz)) return { ok: false, motivo: "rejeitar" };
-    return { ok: true, baseY };
+    return previa;
 }
 
 // ---------- Construção (bloco a bloco) ----------
@@ -362,9 +391,11 @@ function construirCasa(c, modelo, cx, baseY, cz, rotacao, rng) {
     const hzMax = hzMin + dims.d - 1;
     const h = dims.h;
 
-    // Fundação: preenche embaixo do piso para a casa não flutuar em
-    // desnível pequeno, e limpa o volume da casa (árvore, planta).
-    caixaLocal(-hx, -4, hzMin, hx, -1, hzMax, "minecraft:dirt");
+    // Fundação profunda (1.4.2): a avaliação aceita colina, então
+    // preenche 10 blocos embaixo do piso — casa em encosta fica
+    // apoiada em terra em vez de flutuar — e limpa o volume da
+    // casa (árvore, planta, encosta enterrando a parede).
+    caixaLocal(-hx, -10, hzMin, hx, -1, hzMax, "minecraft:dirt");
     caixaLocal(-hx - 1, 0, hzMin - 1, hx + 1, h + 3, hzMax + 1, "minecraft:air");
     // Piso de tábua de cerejeira
     caixaLocal(-hx, 0, hzMin, hx, 0, hzMax, TABUA);
@@ -412,7 +443,7 @@ function construirCasa(c, modelo, cx, baseY, cz, rotacao, rng) {
     // Varanda: deck, postes de cerca e cobertura de laje na frente
     if (modelo === "varanda") {
         caixaLocal(-hx, 0, hzMin - 2, hx, 0, hzMin - 1, TABUA);
-        caixaLocal(-hx, -2, hzMin - 2, hx, -1, hzMin - 1, "minecraft:dirt");
+        caixaLocal(-hx, -10, hzMin - 2, hx, -1, hzMin - 1, "minecraft:dirt");
         for (const lx of [-hx, hx]) caixaLocal(lx, 1, hzMin - 2, lx, h, hzMin - 2, CERCA);
         caixaLocal(-hx - 1, h + 1, hzMin - 3, hx + 1, h + 1, hzMin - 1, LAJE);
         P(0, h, hzMin - 2, "minecraft:lantern", { hanging_bit: true });
@@ -499,7 +530,7 @@ function construirCasa(c, modelo, cx, baseY, cz, rotacao, rng) {
 
 function construirCerejeira(c, x, baseY, z, rng) {
     const altura = 4 + Math.floor(rng() * 2);
-    c.caixa(x, baseY - 2, z, x, baseY - 1, z, "minecraft:dirt");
+    c.caixa(x, baseY - 6, z, x, baseY - 1, z, "minecraft:dirt");
     c.caixa(x, baseY, z, x, baseY + altura - 1, z, TRONCO, { pillar_axis: "y" });
     for (let dy = -2; dy <= 0; dy++) {
         const raio = dy === 0 ? 1 : 2;
@@ -533,10 +564,9 @@ function construirCaminho(c, x1, z1, x2, z2, baseY, rng) {
         const x = Math.round(x1 + (x2 - x1) * t);
         const z = Math.round(z1 + (z2 - z1) * t);
         for (const [dx, dz] of [[0, 0], [1, 0], [0, 1]]) {
-            c.caixa(x + dx, baseY - 3, z + dz, x + dx, baseY - 2, z + dz, "minecraft:dirt");
+            c.caixa(x + dx, baseY - 8, z + dz, x + dx, baseY - 2, z + dz, "minecraft:dirt");
             c.por(x + dx, baseY - 1, z + dz, rng() < 0.7 ? "minecraft:gravel" : "minecraft:grass_path");
-            c.por(x + dx, baseY, z + dz, "minecraft:air");
-            c.por(x + dx, baseY + 1, z + dz, "minecraft:air");
+            c.caixa(x + dx, baseY, z + dz, x + dx, baseY + 2, z + dz, "minecraft:air");
         }
     }
 }
@@ -552,7 +582,7 @@ function construirVila(dim, candidata, baseY) {
     for (let dx = -6; dx <= 6; dx++) {
         for (let dz = -6; dz <= 6; dz++) {
             if (dx * dx + dz * dz > 42) continue;
-            c.caixa(cx + dx, baseY - 3, cz + dz, cx + dx, baseY - 2, cz + dz, "minecraft:dirt");
+            c.caixa(cx + dx, baseY - 8, cz + dz, cx + dx, baseY - 2, cz + dz, "minecraft:dirt");
             c.por(cx + dx, baseY - 1, cz + dz, rng() < 0.75 ? "minecraft:gravel" : TABUA);
             c.por(cx + dx, baseY, cz + dz, "minecraft:air");
             c.por(cx + dx, baseY + 1, cz + dz, "minecraft:air");
@@ -635,17 +665,29 @@ function tentarGerarVila(dim, regiaoX, regiaoZ) {
     const reg = carregarRegistro();
     let primeiroEsperar = null;
     let ultimoRejeitado = null;
+    let ultimoMotivo = "";
+    const motivos = {};
     for (let tentativa = tentativaAtual(regiaoX, regiaoZ); tentativa < MAX_TENTATIVAS_REGIAO; tentativa++) {
         const candidata = candidataDaRegiao(regiaoX, regiaoZ, tentativa);
         if (!candidata) return; // região sem vila
-        if (!longeDeTudo(candidata.x, candidata.z)) { ultimoRejeitado = candidata; continue; }
+        if (!longeDeTudo(candidata.x, candidata.z)) {
+            ultimoRejeitado = candidata;
+            ultimoMotivo = "perto do spawn/outra vila";
+            motivos[ultimoMotivo] = (motivos[ultimoMotivo] || 0) + 1;
+            continue;
+        }
         const plano = planoDaVila(candidata.semente);
         const avaliacao = avaliarTerreno(dim, candidata.x, candidata.z, plano);
         if (!avaliacao.ok && avaliacao.motivo === "esperar") {
             if (primeiroEsperar === null) primeiroEsperar = tentativa;
             continue;
         }
-        if (!avaliacao.ok) { ultimoRejeitado = candidata; continue; }
+        if (!avaliacao.ok) {
+            ultimoRejeitado = candidata;
+            ultimoMotivo = avaliacao.detalhe || "terreno ruim";
+            motivos[ultimoMotivo] = (motivos[ultimoMotivo] || 0) + 1;
+            continue;
+        }
 
         // Terreno aprovado: registra ANTES de construir para nunca
         // duplicar, mesmo se o mundo fechar no meio da fila.
@@ -681,7 +723,7 @@ function tentarGerarVila(dim, regiaoX, regiaoZ) {
             const proxima = candidataDaRegiao(regiaoX, regiaoZ, primeiroEsperar);
             if (proxima && ultimoRejeitado) {
                 for (const p of world.getPlayers()) {
-                    p.sendMessage(`§d§l[Vila do Perigo] §fO ponto da ${proxima.nome} não servia (mar/terreno ruim). Novo ponto marcado no mapa: (${proxima.x}, ${proxima.z}) 🌸`);
+                    p.sendMessage(`§d§l[Vila do Perigo] §fO ponto da ${proxima.nome} não servia (${ultimoMotivo}). Novo ponto marcado no mapa: (${proxima.x}, ${proxima.z}) 🌸`);
                 }
             }
         }
@@ -694,7 +736,8 @@ function tentarGerarVila(dim, regiaoX, regiaoZ) {
     salvarRegistro();
     if (ultimoRejeitado) {
         for (const p of world.getPlayers()) {
-            p.sendMessage(`§d§l[Vila do Perigo] §fNão achei terra firme para a ${ultimoRejeitado.nome} nesta região — o mapa já aponta para a próxima vila planejada. 🌸`);
+            const resumo = Object.entries(motivos).map(([m, n]) => `${m} x${n}`).join(", ");
+            p.sendMessage(`§d§l[Vila do Perigo] §fNão achei terra firme para a ${ultimoRejeitado.nome} nesta região (${resumo}) — o mapa já aponta para a próxima vila planejada. 🌸`);
         }
     }
 }
