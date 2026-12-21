@@ -176,17 +176,24 @@ export function planoTelhado(modelo, w, d, h) {
         }
         return celulas;
     }
-    // Altura do telhado em cada fileira lz (beiral -> cumeeira).
+    // 1.4.6: telhado inclinado de verdade (a 1.4.5 parecia laje
+    // gigante: miolo inteiro de laje no mesmo nível e beiral
+    // lateral de 1 bloco em volta). Agora cada fileira sobe um
+    // degrau do beiral até a cumeeira — escadas em todas as
+    // fileiras, só a(s) fileira(s) da cumeeira em laje — e sem
+    // beiral lateral (lx só até a parede), então o telhado lê
+    // como telhado de vila normal, com cumeeira visível.
     const alturaFileira = (lz) => {
-        if (lz === hzMin - 1 || lz === hzMax + 1) return h + 1; // beiral
-        if (lz === hzMin || lz === hzMax) return h + 2;         // sobre a parede
-        return h + 3;                                            // miolo/cumeeira
+        const distBorda = Math.min(lz - (hzMin - 1), (hzMax + 1) - lz);
+        return h + 1 + distBorda;
     };
+    const alturaMax = Math.max(...Array.from(
+        { length: d + 2 }, (_, i) => alturaFileira(hzMin - 1 + i)));
     for (let lz = hzMin - 1; lz <= hzMax + 1; lz++) {
         const ly = alturaFileira(lz);
-        const tipo = ly === h + 3 ? "laje" : "escada";
+        const tipo = ly === alturaMax ? "laje" : "escada";
         const lado = lz <= (hzMin + hzMax) / 2 ? "frente" : "fundo";
-        for (let lx = -hx - 1; lx <= hx + 1; lx++) {
+        for (let lx = -hx; lx <= hx; lx++) {
             celulas.push({ lx, ly, lz, tipo, lado });
         }
     }
@@ -199,6 +206,59 @@ export function planoTelhado(modelo, w, d, h) {
         }
     }
     return celulas;
+}
+
+// ---------- Janelas e escada da porta (1.4.6, puros) ----------
+// Feedback do Carlos: vidro colado na porta não fecha (painel de
+// vidro ao lado da porta fica aberto/feio) — tem que ter bloco
+// sólido entre janela e porta. planoJanelas devolve os painéis
+// { lx, ly, lz, parede } garantindo: nenhum painel adjacente à
+// porta (lx 0, hzMin), todo painel flanqueado por bloco sólido
+// dos dois lados na mesma parede. Casa pequena (5 de largura)
+// não tem janela na frente: sobraria painel no canto colado na
+// parede lateral. Frente só nas casas de 7 (painéis em lx +-2,
+// com lx +-1 sólido entre porta e janela e canto em lx +-3).
+export function planoJanelas(modelo, w, d, h) {
+    const hx = Math.floor(w / 2);
+    const hzMin = -Math.floor(d / 2);
+    const hzMax = hzMin + d - 1;
+    const yJanela = modelo === "torre" ? [3, 6] : [2];
+    const janelas = [];
+    for (const ly of yJanela) {
+        if (hx >= 3) {
+            janelas.push({ lx: -2, ly, lz: hzMin, parede: "frente" });
+            janelas.push({ lx: 2, ly, lz: hzMin, parede: "frente" });
+        }
+        janelas.push({ lx: -hx, ly, lz: 0, parede: "esquerda" });
+        janelas.push({ lx: hx, ly, lz: 0, parede: "direita" });
+        if (modelo !== "pequena") {
+            janelas.push({ lx: 0, ly, lz: hzMax, parede: "fundo" });
+        }
+    }
+    return janelas;
+}
+
+// Escada/patamar na frente da porta: a casa senta com o piso 1
+// bloco acima do terreno da plataforma, então sem degrau o
+// aldeão (e o jogador) tem que pular para entrar.
+export function planoEscadaPorta(modelo, d) {
+    const hzMin = -Math.floor(d / 2);
+    // Escada no nível do piso encostada na porta/deck, subindo
+    // em direção à casa: caminho (topo do terreno) -> meio
+    // degrau -> piso, sem pulo. O caminho termina na base dela.
+    const lz = modelo === "varanda" ? hzMin - 3 : hzMin - 1;
+    return [{ lx: 0, ly: 0, lz, tipo: "escada", lado: "frente" }];
+}
+
+// ---------- Moradores (1.4.6, puro) ----------
+// Vila normal: aldeões vanilla morando nas casas; o Perigo é
+// raro — 15% por morador, sorteio determinístico da semente da
+// vila (revisitar/reconstruir não re-rola quem é Perigo).
+export const CHANCE_PERIGO_MORADOR = 0.15;
+export function sorteioMoradores(semente, quantidade) {
+    const rng = rngDaSemente(semente ^ 0x51ab3);
+    return Array.from({ length: quantidade },
+        () => (rng() < CHANCE_PERIGO_MORADOR ? "perigo" : "aldeao"));
 }
 
 // ---------- Avaliação de terreno (pura, testável com Node) ----------
