@@ -90,6 +90,7 @@ let registro = null; // { versao, vilas: [{nome,x,y,z,regiaoX,regiaoZ,terraforma
 let salMundo = 0; // sal por mundo (1.4.4); 0 = legado
 const regioesEmConstrucao = new Set();
 const vilasReconstruindo = new Set();
+const ultimaChecagemInundada = new Map(); // chave -> Date.now() da última checagem seca
 
 // Sal do mundo: sorteado e guardado na primeira carga de um mundo
 // novo. Se o mundo já tinha registro de vila (pré-1.4.4), fica 0
@@ -234,12 +235,31 @@ function ehVegetacao(id) {
         id.includes("coral") || id.includes("cave_vines");
 }
 
+// Vegetação aquática: se ela é a primeira coisa da coluna, a
+// coluna é água (kelp/seagrass substituem os blocos de água, então
+// varrer atravessando a vegetação chegava no fundo de areia e a
+// amostra contava como "terra" no fundo do oceano — Atlântida
+// 1.4.2/1.4.3/1.4.4).
+const VEGETACAO_AQUATICA = new Set([
+    "minecraft:kelp", "minecraft:seagrass", "minecraft:tall_seagrass",
+    "minecraft:sea_pickle", "minecraft:lily_pad"
+]);
+function ehVegetacaoAquatica(id) {
+    return VEGETACAO_AQUATICA.has(id) || id.includes("coral");
+}
+
 // Altura do chão em (x,z): { y, id } (Y do primeiro bloco livre
 // acima do solo), { agua:true, y } se a superfície é água/lava
 // (y = primeiro bloco livre acima dela), ou null se o
-// chunk não está carregado. Começa do bloco mais alto da coluna
-// (getTopmostBlock) em vez de varrer de y=320 — 320 está fora do
-// limite do mundo e getBlock ali pode lançar erro.
+// chunk não está carregado.
+//
+// NÃO começar a varredura no getTopmostBlock: o heightmap pode
+// devolver o fundo do oceano (líquido não conta como topo), e aí
+// a água acima nunca era vista — baseY nascia na mediana do fundo
+// (~y45) e a plataforma/ilha inteira era gerada submersa, com as
+// casas por cima (bug 1.4.4, vila a -840,911). A varredura começa
+// em max(topo, 100): acima do nível do mar (62) com folga, e o
+// topo real manda em montanha alta.
 function alturaChao(dim, x, z) {
     try {
         let topoY = 319;
@@ -248,7 +268,8 @@ function alturaChao(dim, x, z) {
             if (!topo) return null; // chunk descarregado
             topoY = Math.min(319, topo.location.y);
         } catch (e) { /* sem getTopmostBlock: varre de 319 */ }
-        for (let y = topoY; y > -60; y--) {
+        const inicioY = Math.max(topoY, 100);
+        for (let y = inicioY; y > -60; y--) {
             const b = dim.getBlock({ x, y, z });
             if (!b) return null;
             if (b.isAir) continue;
@@ -257,6 +278,7 @@ function alturaChao(dim, x, z) {
             // a avaliação usa isso para o piso da vila nunca nascer
             // no nível/abaixo da superfície (vila inundada da 1.4.2).
             if (id === "minecraft:water" || id === "minecraft:lava") return { agua: true, y: y + 1 };
+            if (ehVegetacaoAquatica(id)) return { agua: true, y: Math.max(y + 1, 63) };
             if (ehVegetacao(id)) continue;
             return { y: y + 1, id };
         }
@@ -362,6 +384,10 @@ class Construtor {
     aplicar(aoTerminar) {
         let fila = [...this.blocos.values()];
         let rodadasEspera = 0;
+        // Estatísticas para o debug no chat e para a verificação
+        // entre fases: plataforma que "aplicou" 0 blocos não pode
+        // passar despercebida (Atlântida 1.4.4 foi silenciosa).
+        const stats = { aplicados: 0, pulados: 0, falhas: 0, esperas: 0, total: fila.length };
         const passo = () => {
             const pendentes = [];
             const lote = fila.splice(0, 2000); // plataforma tem dezenas de milhares de blocos condicionais
@@ -376,27 +402,31 @@ class Construtor {
                         pendentes.push([x, y, z, id, estados, condicional]);
                         continue;
                     }
-                    if (bloco.typeId === id) continue; // já está certo
-                    if (condicional === "preencher" && ehChaoSolido(bloco.typeId)) continue;
+                    if (bloco.typeId === id) { stats.pulados++; continue; } // já está certo
+                    if (condicional === "preencher" && ehChaoSolido(bloco.typeId)) { stats.pulados++; continue; }
                     if (estados) {
                         try {
                             bloco.setPermutation(BlockPermutation.resolve(id, estados));
+                            stats.aplicados++;
                             continue;
                         } catch (e) { /* estado não existe nesta versão: cai para o bloco puro */ }
                     }
                     bloco.setType(id);
-                } catch (e) { /* bloco individual falhou: a vila continua */ }
+                    stats.aplicados++;
+                } catch (e) { stats.falhas++; /* bloco individual falhou: a vila continua */ }
             }
             fila = fila.concat(pendentes);
             if (fila.length === 0) {
-                aoTerminar();
+                aoTerminar(stats);
             } else if (pendentes.length === lote.length && lote.length > 0) {
                 // Nada avançou: tudo em chunk descarregado. Espera o
                 // jogador voltar (até ~5 min) em vez de desistir e
                 // deixar a vila pela metade.
                 rodadasEspera++;
+                stats.esperas++;
                 if (rodadasEspera > 60) {
-                    aoTerminar();
+                    stats.falhas += fila.length;
+                    aoTerminar(stats);
                 } else {
                     system.runTimeout(passo, 100);
                 }
@@ -657,7 +687,12 @@ function ehChaoSolido(id) {
 // terra firme a plataforma quase só apara o relevo; na água
 // preenche a ilha inteira. Praça/caminhos/casas são colocados
 // depois e vencem onde encostam.
-function construirPlataforma(c, cx, baseY, cz, ilha) {
+function construirPlataforma(c, cx, baseY, cz, ilha, forcar = false) {
+    // forcar: sem condicional — coluna de água é preenchida com
+    // terra até baseY-2 e grama em baseY-1 explicitamente, mesmo
+    // se algo sólido estranho estiver no caminho. Usado na
+    // segunda tentativa quando a verificação reprova a primeira.
+    const condicional = forcar ? undefined : "preencher";
     for (const col of planoPlataforma()) {
         const x = cx + col.dx;
         const z = cz + col.dz;
@@ -666,9 +701,9 @@ function construirPlataforma(c, cx, baseY, cz, ilha) {
         for (let y = topoY - profundidade; y < topoY; y++) {
             c.por(x, y, z,
                 y < topoY - 4 ? "minecraft:stone" : "minecraft:dirt",
-                undefined, "preencher");
+                undefined, condicional);
         }
-        c.por(x, topoY, z, "minecraft:grass_block", undefined, "preencher");
+        c.por(x, topoY, z, "minecraft:grass_block", undefined, condicional);
         // Limpa o que estiver acima do núcleo (árvore, água rasa,
         // encosta): as casas têm limpeza própria, isto é para a
         // praça/caminhos/gramado nascerem livres.
@@ -680,7 +715,7 @@ function construirPlataforma(c, cx, baseY, cz, ilha) {
     }
 }
 
-function construirVila(dim, candidata, baseY, ilha = false) {
+function construirVila(dim, candidata, baseY, ilha = false, opcoes = {}) {
     const plano = planoDaVila(candidata.semente);
     const rng = rngDaSemente(candidata.semente ^ 0x9e3779b9);
     const c = new Construtor(dim);
@@ -688,7 +723,11 @@ function construirVila(dim, candidata, baseY, ilha = false) {
     const cz = candidata.z;
 
     // Terreno primeiro: a vila sempre senta em terra gerada.
-    construirPlataforma(c, cx, baseY, cz, ilha);
+    // Na construção em fases a plataforma vai num Construtor
+    // separado e as casas só entram depois da verificação seca.
+    if (opcoes.plataforma !== false) {
+        construirPlataforma(c, cx, baseY, cz, ilha, opcoes.forcarPlataforma);
+    }
 
     // Praça central: disco de cascalho com fonte de tronco de cerejeira
     for (let dx = -6; dx <= 6; dx++) {
@@ -752,6 +791,65 @@ function construirVila(dim, candidata, baseY, ilha = false) {
     return c;
 }
 
+// Verificação seca pós-plataforma: centro e lote de cada casa
+// precisam ter chão sólido (não água/lava/ar) em baseY-1 e nada
+// de água/lava em baseY (piso). Sem isso, casa nenhuma é colocada.
+function verificarPlataforma(dim, candidata, baseY) {
+    const plano = planoDaVila(candidata.semente);
+    const pontos = [{ x: candidata.x, z: candidata.z }];
+    for (const casa of plano.casas) {
+        pontos.push({
+            x: candidata.x + Math.round(Math.cos(casa.angulo) * casa.raio),
+            z: candidata.z + Math.round(Math.sin(casa.angulo) * casa.raio)
+        });
+    }
+    let secos = 0;
+    const problemas = [];
+    for (const p of pontos) {
+        try {
+            const chao = dim.getBlock({ x: p.x, y: baseY - 1, z: p.z });
+            const piso = dim.getBlock({ x: p.x, y: baseY, z: p.z });
+            if (!chao || !piso) { problemas.push(`chunk descarregado em (${p.x},${p.z})`); continue; }
+            const chaoMolhado = chao.isAir ||
+                chao.typeId === "minecraft:water" || chao.typeId === "minecraft:lava";
+            const pisoMolhado =
+                piso.typeId === "minecraft:water" || piso.typeId === "minecraft:lava";
+            if (chaoMolhado || pisoMolhado) {
+                problemas.push(`(${p.x},${p.z}) chao=${chao.typeId} piso=${piso.typeId}`);
+            } else {
+                secos++;
+            }
+        } catch (e) {
+            problemas.push(`erro em (${p.x},${p.z})`);
+        }
+    }
+    return { ok: secos === pontos.length, secos, total: pontos.length, problemas };
+}
+
+// Construção em fases (1.4.5): 1) plataforma, 2) verificação
+// seca, 3) só então praça/casas. Se a verificação reprovar,
+// tenta de novo com preenchimento forçado; reprovando de novo,
+// NÃO constrói casa embaixo d'água — chama aoFalhar com o motivo.
+// aoTerminar(construtorCasas, statsPlataforma, verificacao)
+function construirVilaEmFases(dim, candidata, baseY, ilha, aoTerminar, aoFalhar) {
+    const tentarPlataforma = (forcar) => {
+        const cPlat = new Construtor(dim);
+        construirPlataforma(cPlat, candidata.x, baseY, candidata.z, ilha, forcar);
+        cPlat.aplicar((stats) => {
+            const verificacao = verificarPlataforma(dim, candidata, baseY);
+            if (verificacao.ok) {
+                const cCasas = construirVila(dim, candidata, baseY, ilha, { plataforma: false });
+                cCasas.aplicar(() => aoTerminar(cCasas, stats, verificacao));
+            } else if (!forcar) {
+                tentarPlataforma(true);
+            } else {
+                aoFalhar(stats, verificacao);
+            }
+        });
+    };
+    tentarPlataforma(false);
+}
+
 function nascerMoradores(dim, construtor, nomeVila) {
     let nascidos = 0;
     for (const pos of construtor.nascimentos) {
@@ -811,19 +909,33 @@ function tentarGerarVila(dim, regiaoX, regiaoZ) {
             : candidata.nome;
         const vila = {
             nome, x: candidata.x, y: avaliacao.baseY, z: candidata.z,
-            regiaoX, regiaoZ, terraformada: true, semente: candidata.semente
+            // terraformada só vira true depois da verificação seca:
+            // se a plataforma falhar, a checagem de inundada tenta
+            // reconstruir quando um jogador chegar perto.
+            regiaoX, regiaoZ, terraformada: false, semente: candidata.semente
         };
         reg.vilas.push(vila);
         salvarRegistro();
+        for (const p of world.getPlayers()) {
+            p.sendMessage(`§d§l[Vila do Perigo] §fGerando ${nome}: piso y=${avaliacao.baseY}, nível da água ${avaliacao.nivelAgua === null || avaliacao.nivelAgua === undefined ? "nenhum" : avaliacao.nivelAgua}, água ${avaliacao.pctAgua ?? "?"}% — plataforma primeiro, casas depois 🌸`);
+        }
 
-        const construtor = construirVila(dim, candidata, avaliacao.baseY, avaliacao.ilha);
-        construtor.aplicar(() => {
-            regioesEmConstrucao.delete(chave);
-            const moradores = nascerMoradores(dim, construtor, nome);
-            for (const p of world.getPlayers()) {
-                p.sendMessage(`§d§l[Vila do Perigo] §f${nome} construída em (${vila.x}, ${vila.y}, ${vila.z}) — ${moradores} Perigos morando lá, tudo caiu do caminhão! 🌸`);
-            }
-        });
+        construirVilaEmFases(dim, candidata, avaliacao.baseY, avaliacao.ilha,
+            (construtor, stats, verificacao) => {
+                regioesEmConstrucao.delete(chave);
+                vila.terraformada = true;
+                salvarRegistro();
+                const moradores = nascerMoradores(dim, construtor, nome);
+                for (const p of world.getPlayers()) {
+                    p.sendMessage(`§d§l[Vila do Perigo] §f${nome} construída em (${vila.x}, ${vila.y}, ${vila.z}) — plataforma: ${stats.aplicados} blocos aplicados, ${stats.pulados} pulados, ${stats.falhas} falhas; chão seco ${verificacao.secos}/${verificacao.total}; ${moradores} Perigos morando lá, tudo caiu do caminhão! 🌸`);
+                }
+            },
+            (stats, verificacao) => {
+                regioesEmConstrucao.delete(chave);
+                for (const p of world.getPlayers()) {
+                    p.sendMessage(`§d§l[Vila do Perigo] §fA plataforma da ${nome} não secou (seco ${verificacao.secos}/${verificacao.total}: ${verificacao.problemas.slice(0, 3).join("; ")}; aplicados ${stats.aplicados}, pulados ${stats.pulados}, falhas ${stats.falhas}) — casas NÃO foram construídas embaixo d'água. Chegue perto de novo para tentar outra vez 🌸`);
+                }
+            });
         return;
     }
     if (primeiroEsperar !== null) {
@@ -855,18 +967,21 @@ function tentarGerarVila(dim, regiaoX, regiaoZ) {
     }
 }
 
-// Recuperação da vila inundada (pré-1.4.4): se uma vila antiga
-// estiver com água na altura do piso, reconstrói a MESMA vila
-// (mesmo ponto, mesma semente) sobre plataforma/ilha quando um
-// jogador chega perto. Vila antiga em terra firme só ganha a
-// marca e nunca é tocada — nada de atropelar construção do
-// jogador fora da pegada da própria vila inundada.
+// Recuperação da vila inundada (QUALQUER versão, inclusive
+// 1.4.4 — a marca terraformada não isenta mais: ela era gravada
+// antes de construir e a Atlântida 1.4.4 ficou marcada como boa).
+// Se uma vila registrada estiver com água na altura do piso,
+// reconstrói a MESMA vila (mesmo ponto, mesma semente) sobre
+// plataforma/ilha quando um jogador chega perto. Vila em terra
+// firme não é tocada — nada de atropelar construção do jogador
+// fora da pegada da própria vila inundada. Checagem seca tem
+// cooldown de 10 min para não amostrar a cada passada do loop.
 function verificarVilasInundadas(dim, player) {
     const reg = carregarRegistro();
     for (const vila of reg.vilas) {
-        if (vila.terraformada) continue;
         const chave = `${vila.regiaoX},${vila.regiaoZ}`;
         if (vilasReconstruindo.has(chave)) continue;
+        if (Date.now() - (ultimaChecagemInundada.get(chave) || 0) < 600000) continue;
         if (Math.hypot(player.location.x - vila.x, player.location.z - vila.z) > 160) continue;
         // Amostra anéis ao redor da praça: água com superfície na
         // altura do piso (ou acima) = vila inundada.
@@ -887,17 +1002,16 @@ function verificarVilasInundadas(dim, player) {
         }
         if (carregadas < 12) continue; // chunk ainda carregando
         if (molhadas / carregadas <= 0.3) {
-            vila.terraformada = true; // terra firme: não mexe
-            salvarRegistro();
+            ultimaChecagemInundada.set(chave, Date.now()); // seca: não mexe
             continue;
         }
         vilasReconstruindo.add(chave);
         const baseY = Math.max(vila.y, nivelAgua + 2);
         vila.y = baseY;
-        vila.terraformada = true; // marca antes: não reconstrói 2x
+        vila.terraformada = false; // só volta a true após verificação seca
         salvarRegistro();
         for (const p of world.getPlayers()) {
-            p.sendMessage(`§d§l[Vila do Perigo] §fA ${vila.nome} estava inundada — reconstruindo com terreno gerado (ilha/plataforma) 🌸`);
+            p.sendMessage(`§d§l[Vila do Perigo] §fA ${vila.nome} estava inundada — reconstruindo com terreno gerado (ilha/plataforma), piso y=${baseY}, nível da água ${nivelAgua - 1} 🌸`);
         }
         // Moradores antigos saem para não duplicar com os novos.
         try {
@@ -912,15 +1026,23 @@ function verificarVilasInundadas(dim, player) {
         const semente = Number.isInteger(vila.semente)
             ? vila.semente
             : candidataDaRegiao(vila.regiaoX, vila.regiaoZ, 0, 0).semente;
-        const construtor = construirVila(dim,
-            { x: vila.x, z: vila.z, semente }, baseY, true);
-        construtor.aplicar(() => {
-            vilasReconstruindo.delete(chave);
-            const moradores = nascerMoradores(dim, construtor, vila.nome);
-            for (const p of world.getPlayers()) {
-                p.sendMessage(`§d§l[Vila do Perigo] §f${vila.nome} reconstruída em terra firme (${vila.x}, ${vila.y}, ${vila.z}) — ${moradores} Perigos de volta, sem inundação! 🌸`);
-            }
-        });
+        construirVilaEmFases(dim, { x: vila.x, z: vila.z, semente }, baseY, true,
+            (construtor, stats, verificacao) => {
+                vilasReconstruindo.delete(chave);
+                vila.terraformada = true;
+                salvarRegistro();
+                const moradores = nascerMoradores(dim, construtor, vila.nome);
+                for (const p of world.getPlayers()) {
+                    p.sendMessage(`§d§l[Vila do Perigo] §f${vila.nome} reconstruída em terra firme (${vila.x}, ${vila.y}, ${vila.z}) — plataforma: ${stats.aplicados} aplicados, ${stats.pulados} pulados, ${stats.falhas} falhas; chão seco ${verificacao.secos}/${verificacao.total}; ${moradores} Perigos de volta, sem inundação! 🌸`);
+                }
+            },
+            (stats, verificacao) => {
+                vilasReconstruindo.delete(chave);
+                ultimaChecagemInundada.set(chave, Date.now());
+                for (const p of world.getPlayers()) {
+                    p.sendMessage(`§d§l[Vila do Perigo] §fA plataforma da ${vila.nome} não secou (seco ${verificacao.secos}/${verificacao.total}: ${verificacao.problemas.slice(0, 3).join("; ")}; aplicados ${stats.aplicados}, pulados ${stats.pulados}, falhas ${stats.falhas}) — casas NÃO foram reconstruídas embaixo d'água 🌸`);
+                }
+            });
     }
 }
 
