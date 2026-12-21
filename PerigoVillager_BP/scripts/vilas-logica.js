@@ -260,7 +260,14 @@ export function avaliarAmostras(amostras, opcoes = {}) {
             return { ok: false, motivo: "rejeitar", detalhe: `construcao perto (${opcoes.sinaisConstrucao} sinais)` };
         }
         const alturasTerra = carregadas.filter((a) => !ehAgua(a)).map((a) => a.y).sort((a, b) => a - b);
-        const niveis = carregadas.filter(ehAgua)
+        // Nível da água também das amostras dos lotes/praça: a
+        // grade do raio pode cair em terra baixa enquanto os lotes
+        // estão no lago — sem isso o baseY nascia submerso.
+        const todas = carregadas.concat(
+            (opcoes.amostrasCasas || []).flat(),
+            opcoes.amostrasPraca || []
+        ).filter((a) => a !== null);
+        const niveis = todas.filter(ehAgua)
             .map((a) => (typeof a === "object" ? a.y : null))
             .filter((y) => Number.isFinite(y));
         let baseY = alturasTerra.length > 0
@@ -277,7 +284,9 @@ export function avaliarAmostras(amostras, opcoes = {}) {
             }
         }
         return {
-            ok: true, baseY, ilha: pctAgua > 25,
+            ok: true, baseY, ilha: pctAgua > 25 || niveis.length > 0,
+            nivelAgua: niveis.length > 0 ? Math.max(...niveis) - 1 : null,
+            pctAgua,
             detalhe: `terraformar agua ${pctAgua}% desnivel ${desnivel}`
         };
     }
