@@ -134,6 +134,68 @@ export function rotacionar(lx, lz, rotacao) {
     }
 }
 
+
+// ---------- Plano do telhado (puro, testável com Node) ----------
+// Retorna TODAS as células do telhado de uma casa: { lx, ly, lz,
+// tipo: "escada"|"laje"|"tabua", lado }. A 1.4.2 só colocava as
+// escadas da borda (beiral + fileira da parede) e a cumeeira de
+// laje: as fileiras internas (lz -1 e +1 numa casa de 5) nunca
+// eram colocadas e o telhado nascia com buracos visíveis de cima.
+// Agora cada fileira de lz entre o beiral e a cumeeira tem célula:
+// beiral e parede em escada subindo, miolo em laje no nível da
+// cumeeira, e as empenas (triângulos laterais) fechadas com tábua
+// até encostar no telhado.
+export function planoTelhado(modelo, w, d, h) {
+    const hx = Math.floor(w / 2);
+    const hzMin = -Math.floor(d / 2);
+    const hzMax = hzMin + d - 1;
+    const celulas = [];
+    if (modelo === "torre") {
+        // Pirâmide sobre a varanda: laje cheia, anel de escadas
+        // viradas para fora e miolo de laje — sem célula faltando.
+        for (let lx = -hx; lx <= hx; lx++)
+            for (let lz = hzMin; lz <= hzMax; lz++)
+                celulas.push({ lx, ly: h + 4, lz, tipo: "laje" });
+        for (let lx = -hx + 1; lx <= hx - 1; lx++) {
+            for (let lz = hzMin + 1; lz <= hzMax - 1; lz++) {
+                const borda = lx === -hx + 1 || lx === hx - 1 || lz === hzMin + 1 || lz === hzMax - 1;
+                if (!borda) {
+                    celulas.push({ lx, ly: h + 5, lz, tipo: "laje" });
+                    continue;
+                }
+                const lado = lz === hzMin + 1 ? "frente"
+                    : lz === hzMax - 1 ? "fundo"
+                    : lx === -hx + 1 ? "esquerda" : "direita";
+                celulas.push({ lx, ly: h + 5, lz, tipo: "escada", lado });
+            }
+        }
+        return celulas;
+    }
+    // Altura do telhado em cada fileira lz (beiral -> cumeeira).
+    const alturaFileira = (lz) => {
+        if (lz === hzMin - 1 || lz === hzMax + 1) return h + 1; // beiral
+        if (lz === hzMin || lz === hzMax) return h + 2;         // sobre a parede
+        return h + 3;                                            // miolo/cumeeira
+    };
+    for (let lz = hzMin - 1; lz <= hzMax + 1; lz++) {
+        const ly = alturaFileira(lz);
+        const tipo = ly === h + 3 ? "laje" : "escada";
+        const lado = lz <= (hzMin + hzMax) / 2 ? "frente" : "fundo";
+        for (let lx = -hx - 1; lx <= hx + 1; lx++) {
+            celulas.push({ lx, ly, lz, tipo, lado });
+        }
+    }
+    // Empenas: fecha o triângulo lateral com tábua até o telhado.
+    for (const lx of [-hx, hx]) {
+        for (let lz = hzMin; lz <= hzMax; lz++) {
+            for (let ly = h + 1; ly < alturaFileira(lz); ly++) {
+                celulas.push({ lx, ly, lz, tipo: "tabua" });
+            }
+        }
+    }
+    return celulas;
+}
+
 // ---------- Avaliação de terreno (pura, testável com Node) ----------
 // A 1.4.1 rejeitava TUDO: exigia terra firme e seca em ~70 pontos,
 // desnível <= 4 num raio de 32 e bioma de uma lista curta nos 4
@@ -162,13 +224,24 @@ export function biomaBloqueado(id) {
 // Retorna { ok, baseY, detalhe } ou { ok:false, motivo, detalhe },
 // onde motivo é "esperar" (falta chunk) ou "rejeitar", e detalhe é
 // texto curto para o chat ("agua 80%", "desnivel 18", "bioma river").
+function ehAgua(a) {
+    return a === "agua" || (a !== null && typeof a === "object" && a.agua === true);
+}
+
+// Fração de água num lote (casa/praça); null se quase nada carregado.
+function fracaoAgua(amostras) {
+    const carregadas = (amostras || []).filter((a) => a !== null);
+    if (carregadas.length < 3) return null;
+    return carregadas.filter(ehAgua).length / carregadas.length;
+}
+
 export function avaliarAmostras(amostras, opcoes = {}) {
     const total = amostras.length;
     const carregadas = amostras.filter((a) => a !== null);
     if (total === 0 || carregadas.length < total * 0.6) {
         return { ok: false, motivo: "esperar", detalhe: "chunk descarregado" };
     }
-    const aguas = carregadas.filter((a) => a === "agua").length;
+    const aguas = carregadas.filter(ehAgua).length;
     const pctAgua = Math.round((aguas / carregadas.length) * 100);
     if (pctAgua > 50) {
         return { ok: false, motivo: "rejeitar", detalhe: `agua ${pctAgua}%` };
@@ -177,11 +250,61 @@ export function avaliarAmostras(amostras, opcoes = {}) {
     if (biomaBloqueado(bioma) && pctAgua > 35) {
         return { ok: false, motivo: "rejeitar", detalhe: `bioma ${String(bioma).replace(/^minecraft:/, "")} agua ${pctAgua}%` };
     }
-    const alturas = carregadas.filter((a) => a !== "agua").map((a) => a.y).sort((a, b) => a - b);
+    // 1.4.3: maioria no raio inteiro não basta — na 1.4.2 a vila
+    // nasceu dentro de um lago porque a margem contava como terra
+    // e os lotes das casas/praça estavam na água. Cada lote é
+    // avaliado: casa com maioria de água no lote é casa molhada;
+    // se mais de 25% das casas (ou a praça) estiverem molhadas, o
+    // ponto é rejeitado e a busca desloca para terra firme.
+    if (Array.isArray(opcoes.amostrasCasas) && opcoes.amostrasCasas.length > 0) {
+        let molhadas = 0;
+        let avaliadas = 0;
+        for (const lote of opcoes.amostrasCasas) {
+            const f = fracaoAgua(lote);
+            if (f === null) continue;
+            avaliadas++;
+            if (f > 0.5) molhadas++;
+        }
+        if (avaliadas > 0 && molhadas / avaliadas > 0.25) {
+            return {
+                ok: false, motivo: "rejeitar",
+                detalhe: `casas na agua ${molhadas}/${avaliadas}`
+            };
+        }
+    }
+    const fPraca = fracaoAgua(opcoes.amostrasPraca);
+    if (fPraca !== null && fPraca > 0.5) {
+        return {
+            ok: false, motivo: "rejeitar",
+            detalhe: `praca na agua ${Math.round(fPraca * 100)}%`
+        };
+    }
+    const alturas = carregadas.filter((a) => !ehAgua(a)).map((a) => a.y).sort((a, b) => a - b);
     if (alturas.length === 0) {
         return { ok: false, motivo: "rejeitar", detalhe: `agua ${pctAgua}%` };
     }
-    const baseY = alturas[Math.floor(alturas.length / 2)];
+    let baseY = alturas[Math.floor(alturas.length / 2)];
+    // O piso da vila (baseY) e o chão da praça/caminhos (baseY-1)
+    // têm que ficar ACIMA da superfície da água amostrada: na
+    // 1.4.2 a mediana da margem deixava o piso no nível/abaixo da
+    // água e a vila nascia inundada. Amostra de água traz o Y do
+    // primeiro bloco livre acima dela; baseY >= esse Y + 1 põe o
+    // cascalho da praça fora d'água e a fundação vira plataforma.
+    // Se precisar subir mais de 3 acima da mediana, é lago/fundo
+    // de vale: rejeita e desloca o ponto em vez de erguer palafita.
+    const niveisAgua = carregadas.filter(ehAgua)
+        .map((a) => (typeof a === "object" ? a.y : null))
+        .filter((y) => Number.isFinite(y));
+    if (niveisAgua.length > 0) {
+        const baseMinima = Math.max(...niveisAgua) + 1;
+        if (baseMinima > baseY + 3) {
+            return {
+                ok: false, motivo: "rejeitar",
+                detalhe: `agua acima do piso (nivel ${baseMinima - 1})`
+            };
+        }
+        baseY = Math.max(baseY, baseMinima);
+    }
     // Desnível "útil" entre os percentis 10 e 90: ignora um pico ou
     // um buraco isolado na borda; colina normal passa, paredão não.
     const p10 = alturas[Math.floor(alturas.length * 0.1)];

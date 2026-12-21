@@ -94,7 +94,7 @@ Vilas de **madeira de cerejeira** espalhadas pelo mundo, com Perigos morando nel
 - **Geração ao chegar perto**: a vila é construída quando você chega perto do ponto sorteado, em terreno plano de planície/bosque de cerejeira (e biomas vizinhos), sem construir por cima de água, lava ou construção existente.
 - **Estrutura**: praça central com fonte, caminhos de cascalho, postes com lamparina, cerejeiras decorativas e 5 a 9 casas de 4 modelos (casa pequena, casa com varanda, lojinha do Perigo e torre de observação), todas de cerejeira e viradas para a praça.
 - **Moradores**: um Perigo por casa (dois na lojinha), com as trocas baratas de sempre.
-- **Mapa**: o Mapa dos Domos mostra as vilas já construídas (§c■) e a próxima vila planejada (§f■) — voe até o ponto indicado que ela nasce quando você chegar perto. Se o ponto cair no mar ou em terreno ruim, o marcador muda para o próximo ponto da região e você é avisado no chat com o motivo (ex.: `agua 80%`, `desnivel 18`). A checagem é por maioria: colina, praia na borda e rio cortando a área não impedem a vila (1.4.2).
+- **Mapa**: o Mapa dos Domos mostra as vilas já construídas (§c■) e a próxima vila planejada (§f■) — voe até o ponto indicado que ela nasce quando você chegar perto. Se o ponto cair no mar ou em terreno ruim, o marcador muda para o próximo ponto da região e você é avisado no chat com o motivo (ex.: `agua 80%`, `desnivel 18`). A checagem é por maioria e por lote (1.4.3): colina, praia na borda e rio cortando a área não impedem a vila, mas lote de casa/praça dentro de lago faz o ponto mudar para terra firme, e o piso nasce acima do nível da água — nada de vila inundada nem telhado com buraco.
 
 ---
 

@@ -13,10 +13,12 @@
 //   re-rola o sorteio. Regiões vizinhas garantem >= 1536 blocos
 //   entre vilas pela geometria (ver vilas-logica.js).
 // - Quando um jogador chega a até 110 blocos do ponto candidato, o
-//   terreno é conferido por maioria (1.4.2): só rejeita se a maior
-//   parte for água, se o desnível for extremo ou se houver
-//   construção de verdade no caminho; colina, praia na borda e rio
-//   cortando a pegada a fundação profunda das casas resolve. O
+//   terreno é conferido por maioria (1.4.2) e por lote (1.4.3):
+//   só rejeita se a maior parte for água, se mais de 25% dos lotes
+//   das casas (ou a praça) estiverem na água, se o desnível for
+//   extremo ou se houver construção de verdade no caminho; o piso
+//   nasce acima da superfície da água amostrada, e colina, praia
+//   na borda e rio cortando a pegada a fundação profunda resolve. O
 //   motivo de cada rejeição vai para o chat (agua N%, desnivel N,
 //   bioma X) para dar para diagnosticar em jogo.
 //   Se não servir (ex.: candidato no meio do mar), tenta pontos
@@ -44,6 +46,7 @@ import {
     avaliarAmostras,
     candidataDaRegiao,
     planoDaVila,
+    planoTelhado,
     regiaoDe,
     rngDaSemente,
     rotacionar,
@@ -209,7 +212,8 @@ function ehVegetacao(id) {
 }
 
 // Altura do chão em (x,z): { y, id } (Y do primeiro bloco livre
-// acima do solo), "agua" se a superfície é água/lava, ou null se o
+// acima do solo), { agua:true, y } se a superfície é água/lava
+// (y = primeiro bloco livre acima dela), ou null se o
 // chunk não está carregado. Começa do bloco mais alto da coluna
 // (getTopmostBlock) em vez de varrer de y=320 — 320 está fora do
 // limite do mundo e getBlock ali pode lançar erro.
@@ -226,7 +230,10 @@ function alturaChao(dim, x, z) {
             if (!b) return null;
             if (b.isAir) continue;
             const id = b.typeId;
-            if (id === "minecraft:water" || id === "minecraft:lava") return "agua";
+            // Água/lava com o Y do primeiro bloco livre acima dela:
+            // a avaliação usa isso para o piso da vila nunca nascer
+            // no nível/abaixo da superfície (vila inundada da 1.4.2).
+            if (id === "minecraft:water" || id === "minecraft:lava") return { agua: true, y: y + 1 };
             if (ehVegetacao(id)) continue;
             return { y: y + 1, id };
         }
@@ -274,14 +281,29 @@ function avaliarTerreno(dim, cx, cz, plano) {
             pontos.push({ x: cx + dx, z: cz + dz });
         }
     }
-    for (const casa of plano.casas) {
-        pontos.push({
-            x: cx + Math.round(Math.cos(casa.angulo) * casa.raio),
-            z: cz + Math.round(Math.sin(casa.angulo) * casa.raio)
-        });
-    }
+    // 1.4.3: cada lote (casa e praça) é amostrado em grade 3x3 —
+    // maioria de terra no raio inteiro não basta se os lotes estão
+    // dentro de um lago (vila inundada da 1.4.2).
+    const amostrasCasas = plano.casas.map((casa) => {
+        const hx = cx + Math.round(Math.cos(casa.angulo) * casa.raio);
+        const hz = cz + Math.round(Math.sin(casa.angulo) * casa.raio);
+        pontos.push({ x: hx, z: hz });
+        const lote = [];
+        for (const dx of [-3, 0, 3])
+            for (const dz of [-3, 0, 3])
+                lote.push(alturaChao(dim, hx + dx, hz + dz));
+        return lote;
+    });
+    const amostrasPraca = [];
+    for (const dx of [-4, 0, 4])
+        for (const dz of [-4, 0, 4])
+            amostrasPraca.push(alturaChao(dim, cx + dx, cz + dz));
     const amostras = pontos.map((p) => alturaChao(dim, p.x, p.z));
-    const previa = avaliarAmostras(amostras, { biomaCentro: biomaDoCentro(dim, cx, cz) });
+    const previa = avaliarAmostras(amostras, {
+        biomaCentro: biomaDoCentro(dim, cx, cz),
+        amostrasCasas,
+        amostrasPraca
+    });
     if (!previa.ok) return previa;
     // Só varre construção se o terreno em si já passou.
     const sinais = contarSinaisConstrucao(dim, cx, previa.baseY, cz);
@@ -311,15 +333,22 @@ class Construtor {
                     this.por(x, y, z, id, estados);
     }
     aplicar(aoTerminar) {
-        const fila = [...this.blocos.values()];
-        let i = 0;
+        let fila = [...this.blocos.values()];
+        let rodadasEspera = 0;
         const passo = () => {
-            const fim = Math.min(i + 400, fila.length);
-            for (; i < fim; i++) {
-                const [x, y, z, id, estados] = fila[i];
+            const pendentes = [];
+            const lote = fila.splice(0, 400);
+            for (const [x, y, z, id, estados] of lote) {
                 try {
                     const bloco = this.dim.getBlock({ x, y, z });
-                    if (!bloco) continue; // chunk descarregou no meio: pula
+                    if (!bloco) {
+                        // Chunk descarregado NÃO pula o bloco (isso
+                        // deixava buraco em telhado/parede): ele volta
+                        // para a fila e é tentado de novo quando o
+                        // chunk recarregar.
+                        pendentes.push([x, y, z, id, estados]);
+                        continue;
+                    }
                     if (estados) {
                         try {
                             bloco.setPermutation(BlockPermutation.resolve(id, estados));
@@ -329,10 +358,22 @@ class Construtor {
                     bloco.setType(id);
                 } catch (e) { /* bloco individual falhou: a vila continua */ }
             }
-            if (i < fila.length) {
-                system.runTimeout(passo, 1);
-            } else {
+            fila = fila.concat(pendentes);
+            if (fila.length === 0) {
                 aoTerminar();
+            } else if (pendentes.length === lote.length && lote.length > 0) {
+                // Nada avançou: tudo em chunk descarregado. Espera o
+                // jogador voltar (até ~5 min) em vez de desistir e
+                // deixar a vila pela metade.
+                rodadasEspera++;
+                if (rodadasEspera > 60) {
+                    aoTerminar();
+                } else {
+                    system.runTimeout(passo, 100);
+                }
+            } else {
+                rodadasEspera = 0;
+                system.runTimeout(passo, 1);
             }
         };
         passo();
@@ -352,9 +393,10 @@ const VIDRO = "minecraft:glass_pane";
 // frente -Z local; a escada do telhado sobe em direção à cumeeira.
 function escadaPara(rotacao, lado) {
     // lado: "frente" (z mínimo local) sobe para +Z local;
-    //       "fundo" (z máximo local) sobe para -Z local.
+    //       "fundo" (z máximo local) sobe para -Z local;
+    //       "esquerda" (x mínimo) sobe para +X; "direita" para -X.
     // weirdo_direction: 0=leste(+X) 1=oeste(-X) 2=sul(+Z) 3=norte(-Z)
-    const base = lado === "frente" ? 2 : 3;
+    const base = { frente: 2, fundo: 3, esquerda: 0, direita: 1 }[lado];
     const ordem = [3, 0, 2, 1]; // norte -> leste -> sul -> oeste (giro horário visto de cima)
     const idx = ordem.indexOf(base);
     return { weirdo_direction: ordem[(idx + rotacao) % 4], upside_down_bit: false };
@@ -449,10 +491,24 @@ function construirCasa(c, modelo, cx, baseY, cz, rotacao, rng) {
         P(0, h, hzMin - 2, "minecraft:lantern", { hanging_bit: true });
     }
 
-    // Telhado de duas águas (escadas de cerejeira) + cumeeira de laje.
-    // Na torre, o telhado é uma pirâmide sobre a varanda do topo.
+    // Telhado pelo plano puro (planoTelhado em vilas-logica.js):
+    // TODAS as fileiras entre beiral e cumeeira têm célula. A
+    // 1.4.2 só colocava beiral + fileira da parede + cumeeira e as
+    // fileiras internas faltavam — telhado com buracos. Estados de
+    // escada do Bedrock: weirdo_direction + upside_down_bit; laje
+    // pura já nasce embaixo (bottom), que é o que o telhado quer.
+    for (const cel of planoTelhado(modelo, dims.w, dims.d, h)) {
+        if (cel.tipo === "escada") {
+            P(cel.lx, cel.ly, cel.lz, ESCADA, escadaPara(rotacao, cel.lado));
+        } else if (cel.tipo === "laje") {
+            P(cel.lx, cel.ly, cel.lz, LAJE);
+        } else {
+            P(cel.lx, cel.ly, cel.lz, TABUA);
+        }
+    }
     if (modelo === "torre") {
-        // Piso do topo + grade da varanda
+        // Piso do topo + grade da varanda (o telhado-pirâmide veio
+        // do plano acima; a grade fica fora dele de propósito).
         caixaLocal(-hx, h + 1, hzMin, hx, h + 1, hzMax, TABUA);
         for (let lx = -hx - 1; lx <= hx + 1; lx++) {
             P(lx, h + 2, hzMin - 1, CERCA);
@@ -465,9 +521,6 @@ function construirCasa(c, modelo, cx, baseY, cz, rotacao, rng) {
         for (const [lx, lz] of [[-hx - 1, hzMin - 1], [hx + 1, hzMin - 1], [-hx - 1, hzMax + 1], [hx + 1, hzMax + 1]]) {
             P(lx, h + 3, lz, "minecraft:lantern", { hanging_bit: false });
         }
-        // Pirâmide de lajes/escadas
-        caixaLocal(-hx, h + 4, hzMin, hx, h + 4, hzMax, LAJE);
-        caixaLocal(-hx + 1, h + 5, hzMin + 1, hx - 1, h + 5, hzMax - 1, ESCADA);
         P(0, h + 6, 0, TRONCO_DESCASCADO, { pillar_axis: "y" });
         P(0, h + 7, 0, "minecraft:lantern", { hanging_bit: false });
         // Escada interna até o topo
@@ -475,26 +528,6 @@ function construirCasa(c, modelo, cx, baseY, cz, rotacao, rng) {
             P(hx - 1, ly, hzMax - 1, "minecraft:ladder", { facing_direction: 4 });
         }
         caixaLocal(hx - 1, h + 1, hzMax - 1, hx - 1, h + 1, hzMax - 1, "minecraft:air");
-    } else {
-        for (let lx = -hx - 1; lx <= hx + 1; lx++) {
-            P(lx, h + 1, hzMin - 1, ESCADA, escadaPara(rotacao, "frente"));
-            P(lx, h + 1, hzMax + 1, ESCADA, escadaPara(rotacao, "fundo"));
-            P(lx, h + 2, hzMin, ESCADA, escadaPara(rotacao, "frente"));
-            P(lx, h + 2, hzMax, ESCADA, escadaPara(rotacao, "fundo"));
-        }
-        // Fecha as empenas (triângulos laterais) com tábua
-        for (const lx of [-hx, hx]) {
-            for (let lz = hzMin; lz <= hzMax; lz++) P(lx, h + 1, lz, TABUA);
-            const meio = Math.floor((hzMin + hzMax) / 2);
-            for (let lz = hzMin + 1; lz <= hzMax - 1; lz++) P(lx, h + 2, lz, TABUA);
-            P(lx, h + 3, meio, TABUA);
-        }
-        // Cumeeira
-        const meio = Math.floor((hzMin + hzMax) / 2);
-        caixaLocal(-hx - 1, h + 3, meio, hx + 1, h + 3, meio, LAJE);
-        if (dims.d >= 6) {
-            caixaLocal(-hx - 1, h + 3, meio + 1, hx + 1, h + 3, meio + 1, LAJE);
-        }
     }
 
     // Interior: cama de lã rosa, lamparina, móvel conforme o modelo
@@ -586,6 +619,7 @@ function construirVila(dim, candidata, baseY) {
             c.por(cx + dx, baseY - 1, cz + dz, rng() < 0.75 ? "minecraft:gravel" : TABUA);
             c.por(cx + dx, baseY, cz + dz, "minecraft:air");
             c.por(cx + dx, baseY + 1, cz + dz, "minecraft:air");
+            c.por(cx + dx, baseY + 2, cz + dz, "minecraft:air");
         }
     }
     // Fonte: anel de tronco descascado com água e lamparina no meio
