@@ -39,9 +39,10 @@
 //   .mcstructure): praça central, caminhos de cascalho, postes com
 //   lamparina, cerejeiras decorativas e 5 a 9 casas de 4 modelos
 //   (pequena, com varanda, lojinha do Perigo e torre de observação),
-//   todas de madeira de cerejeira, viradas para a praça. Um Perigo
-//   mora em cada casa (a lojinha tem dois), com as trocas baratas
-//   de sempre.
+//   todas de madeira de cerejeira, viradas para a praça. Vila
+//   normal (1.4.6): aldeões vanilla moram nas casas (cama, bancada
+//   de trabalho, sino na praça, plantação), e o Perigo é raro —
+//   15% por morador.
 // - Os blocos são colocados numa fila (400 por tick) para não travar
 //   o jogo de uma vez; os Perigos nascem no fim da construção.
 // - O Mapa dos Domos mostra as vilas construídas e a vila planejada
@@ -52,8 +53,11 @@ import {
     avaliarAmostras,
     candidataDaRegiao,
     planoDaVila,
+    planoEscadaPorta,
+    planoJanelas,
     planoPlataforma,
     planoTelhado,
+    sorteioMoradores,
     profundidadePlataforma,
     regiaoDe,
     rngDaSemente,
@@ -447,6 +451,22 @@ const LAJE = "minecraft:cherry_slab";
 const CERCA = "minecraft:cherry_fence";
 const FOLHAS = "minecraft:cherry_leaves";
 const VIDRO = "minecraft:glass_pane";
+const PORTA = "minecraft:cherry_door";
+const ALCAPAO = "minecraft:cherry_trapdoor";
+// Bancadas de trabalho (profissões dos aldeões), uma por casa em
+// rodízio determinístico: o aldeão reivindica a bancada livre e
+// ganha a profissão dela, igual a vila vanilla.
+const BANCADAS = [
+    "minecraft:composter",       // fazendeiro
+    "minecraft:smithing_table",  // ferreiro de ferramentas
+    "minecraft:cartography_table", // cartógrafo
+    "minecraft:lectern",         // bibliotecário
+    "minecraft:barrel",          // pescador
+    "minecraft:fletching_table", // flecheiro
+    "minecraft:stonecutter",     // pedreiro
+    "minecraft:grindstone",      // armeiro
+    "minecraft:loom"             // pastor
+];
 
 // Direção de escada (weirdo_direction) para cada frente local:
 // frente -Z local; a escada do telhado sobe em direção à cumeeira.
@@ -469,7 +489,7 @@ function portaPara(rotacao) {
 
 // Constrói uma casa centrada em (cx, baseY, cz), frente virada para
 // a praça conforme `rotacao`. Coordenadas locais: frente = -Z.
-function construirCasa(c, modelo, cx, baseY, cz, rotacao, rng) {
+function construirCasa(c, modelo, cx, baseY, cz, rotacao, rng, indice = 0) {
     const P = (lx, ly, lz, id, estados) => {
         const r = rotacionar(lx, lz, rotacao);
         c.por(cx + r.x, baseY + ly, cz + r.z, id, estados);
@@ -516,37 +536,62 @@ function construirCasa(c, modelo, cx, baseY, cz, rotacao, rng) {
         caixaLocal(lx, 0, lz, lx, h, lz, TRONCO, { pillar_axis: "y" });
     }
 
-    // Janelas de vidro nas laterais e no fundo
-    const yJanela = modelo === "torre" ? [3, 6] : [2];
-    for (const ly of yJanela) {
-        P(-hx, ly, 0, VIDRO);
-        P(hx, ly, 0, VIDRO);
-        if (modelo !== "pequena") P(0, ly, hzMax, VIDRO);
+    // Janelas (1.4.6, planoJanelas): nenhum painel colado na
+    // porta — bloco sólido entre janela e porta, senão o vidro
+    // não fecha. Peitoril de laje de cerejeira embaixo de cada
+    // painel, do lado de fora.
+    for (const jan of planoJanelas(modelo, dims.w, dims.d, h)) {
+        P(jan.lx, jan.ly, jan.lz, VIDRO);
+        const fora = { frente: [0, -1], fundo: [0, 1], esquerda: [-1, 0], direita: [1, 0] }[jan.parede];
+        P(jan.lx + fora[0], jan.ly - 1, jan.lz + fora[1], LAJE);
     }
 
-    // Porta na frente (a loja é aberta, com balcão)
+    // Porta de cerejeira na frente de TODAS as casas (1.4.6: a
+    // loja também — aldeão precisa entrar para reivindicar cama
+    // e bancada; frente aberta com balcão não deixava).
+    P(0, 1, hzMin, PORTA,
+        { direction: portaPara(rotacao), door_hinge_bit: false, open_bit: false, upper_block_bit: false });
+    P(0, 2, hzMin, PORTA,
+        { direction: portaPara(rotacao), door_hinge_bit: false, open_bit: false, upper_block_bit: true });
     if (modelo === "loja") {
-        caixaLocal(-2, 1, hzMin, 2, 2, hzMin, "minecraft:air");
-        caixaLocal(-2, 1, hzMin, 2, 1, hzMin, CERCA); // balcão
-        // Toldo de lã rosa sobre a frente
-        caixaLocal(-hx, h + 1, hzMin - 1, hx, h + 1, hzMin - 1, "minecraft:pink_wool");
-        P(-hx, h, hzMin - 1, CERCA);
-        P(hx, h, hzMin - 1, CERCA);
-    } else {
-        P(0, 1, hzMin, "minecraft:cherry_door",
-            { direction: portaPara(rotacao), door_hinge_bit: false, open_bit: false, upper_block_bit: false });
-        P(0, 2, hzMin, "minecraft:cherry_door",
-            { direction: portaPara(rotacao), door_hinge_bit: false, open_bit: false, upper_block_bit: true });
-        P(-1, 2, hzMin, VIDRO);
-        P(1, 2, hzMin, VIDRO);
+        // Toldo inclinado de escadas de cerejeira sobre a porta,
+        // apoiado em cercas — sem a laje gigante de antes.
+        for (let lx = -2; lx <= 2; lx++) {
+            P(lx, h + 1, hzMin - 1, ESCADA, escadaPara(rotacao, "frente"));
+        }
+        P(-2, h, hzMin - 1, CERCA);
+        P(2, h, hzMin - 1, CERCA);
+        // Vitrine: barris e baú ao lado da porta, por fora.
+        P(-hx, 1, hzMin - 1, "minecraft:barrel", { pillar_axis: "y" });
+        P(hx, 1, hzMin - 1, "minecraft:chest");
     }
 
-    // Varanda: deck, postes de cerca e cobertura de laje na frente
+    // Escada de cerejeira na porta (planoEscadaPorta): piso 1
+    // bloco acima do terreno não se entra pulando — aldeão
+    // também não. O caminho termina na base da escada.
+    for (const degrau of planoEscadaPorta(modelo, dims.d)) {
+        if (degrau.tipo === "escada") {
+            P(degrau.lx, degrau.ly, degrau.lz, ESCADA, escadaPara(rotacao, degrau.lado));
+        } else {
+            P(degrau.lx, degrau.ly, degrau.lz, LAJE);
+        }
+    }
+
+    // Varanda proporcional (1.4.6): deck de 2 de profundidade,
+    // postes de cerca até o beiral do telhado (sem cobertura de
+    // laje própria flutuando), grade nas laterais com abertura
+    // no meio para a escada.
     if (modelo === "varanda") {
         caixaLocal(-hx, 0, hzMin - 2, hx, 0, hzMin - 1, TABUA);
         caixaLocal(-hx, -10, hzMin - 2, hx, -1, hzMin - 1, "minecraft:dirt");
-        for (const lx of [-hx, hx]) caixaLocal(lx, 1, hzMin - 2, lx, h, hzMin - 2, CERCA);
-        caixaLocal(-hx - 1, h + 1, hzMin - 3, hx + 1, h + 1, hzMin - 1, LAJE);
+        for (const lx of [-hx, hx]) {
+            caixaLocal(lx, 1, hzMin - 2, lx, h + 1, hzMin - 2, CERCA);
+            P(lx, 1, hzMin - 1, CERCA); // grade lateral do deck
+        }
+        for (let lx = -hx; lx <= hx; lx++) {
+            if (lx === 0) continue; // abertura da escada
+            P(lx, 1, hzMin - 2, CERCA);
+        }
         P(0, h, hzMin - 2, "minecraft:lantern", { hanging_bit: true });
     }
 
@@ -589,17 +634,30 @@ function construirCasa(c, modelo, cx, baseY, cz, rotacao, rng) {
         caixaLocal(hx - 1, h + 1, hzMax - 1, hx - 1, h + 1, hzMax - 1, "minecraft:air");
     }
 
-    // Interior: cama de lã rosa, lamparina, móvel conforme o modelo
-    P(-hx + 1, 1, hzMax - 1, "minecraft:pink_wool");
-    P(-hx + 1, 1, hzMax - 2, "minecraft:white_wool");
+    // Interior de vila normal (1.4.6): cama de verdade (aldeão
+    // reivindica para dormir/morar), bancada de trabalho (dá a
+    // profissão), mesa e cadeira de cerejeira, lamparina.
+    // Cama: pé em hzMax-2, cabeceira em hzMax-1 (direction gira
+    // com a casa; fallback coloca a cama pura).
+    const dirCama = [0, 1, 2, 3][rotacao % 4];
+    P(-hx + 1, 1, hzMax - 2, "minecraft:bed",
+        { color: 6, head_piece_bit: false, direction: dirCama });
+    P(-hx + 1, 1, hzMax - 1, "minecraft:bed",
+        { color: 6, head_piece_bit: true, direction: dirCama });
     P(0, h, 0, "minecraft:lantern", { hanging_bit: true });
+    const bancada = BANCADAS[indice % BANCADAS.length];
+    P(hx - 1, 1, hzMax - 1, bancada,
+        bancada === "minecraft:barrel" ? { pillar_axis: "y" } : undefined);
     if (modelo === "loja") {
-        P(hx - 1, 1, hzMax - 1, "minecraft:barrel", { pillar_axis: "y" });
         P(hx - 1, 2, hzMax - 1, "minecraft:barrel", { pillar_axis: "y" });
         P(-hx + 1, 1, hzMin + 1, "minecraft:chest");
         P(hx - 1, 1, hzMin + 1, "minecraft:crafting_table");
     } else if (modelo !== "torre") {
-        P(hx - 1, 1, hzMax - 1, rng() < 0.5 ? "minecraft:bookshelf" : "minecraft:crafting_table");
+        // Mesinha: cerca + placa de pressão de cerejeira, cadeira
+        // de escada de cerejeira virada para ela.
+        P(-hx + 1, 1, hzMin + 1, CERCA);
+        P(-hx + 1, 2, hzMin + 1, "minecraft:cherry_pressure_plate");
+        P(-hx + 2, 1, hzMin + 1, ESCADA, escadaPara(rotacao, "esquerda"));
     }
 
     // Pétalas rosas na frente da casa
@@ -609,32 +667,46 @@ function construirCasa(c, modelo, cx, baseY, cz, rotacao, rng) {
         P(lx, modelo === "varanda" ? 1 : 0, hzMin - 1 - Math.floor(rng() * 2), "minecraft:pink_petals");
     }
 
-    // Morador(es): um Perigo por casa, dois na lojinha
+    // Morador(es): um por casa, dois na loja — aldeão normal
+    // quase sempre; Perigo só no sorteio raro (sorteioMoradores,
+    // aplicado em construirVila sobre esta lista).
     const moradores = modelo === "loja" ? 2 : 1;
     for (let i = 0; i < moradores; i++) {
         const r = rotacionar(i === 0 ? 0 : 1, 0, rotacao);
         c.nascimentos.push({ x: cx + r.x + 0.5, y: baseY + 1, z: cz + r.z + 0.5 });
     }
     // Ponto da porta (para o caminho até a praça)
-    const porta = rotacionar(0, hzMin - 1, rotacao);
+    const porta = rotacionar(0, modelo === "varanda" ? hzMin - 4 : hzMin - 2, rotacao);
     return { portaX: cx + porta.x, portaZ: cz + porta.z };
 }
 
 function construirCerejeira(c, x, baseY, z, rng) {
+    // Copa arredondada em camadas (1.4.6: antes era um cubo de
+    // folhas): camadas largas embaixo com cantos cortados,
+    // estreitando até um topo em cruz; galhos de tronco saindo
+    // na diagonal.
     const altura = 4 + Math.floor(rng() * 2);
     c.caixa(x, baseY - 6, z, x, baseY - 1, z, "minecraft:dirt");
     c.caixa(x, baseY, z, x, baseY + altura - 1, z, TRONCO, { pillar_axis: "y" });
-    for (let dy = -2; dy <= 0; dy++) {
-        const raio = dy === 0 ? 1 : 2;
+    for (const [dx, dz] of [[1, 0], [-1, 1], [0, -1]]) {
+        if (rng() < 0.7) c.por(x + dx, baseY + altura - 2, z + dz, TRONCO, { pillar_axis: "x" });
+    }
+    const camadas = [
+        { dy: -2, raio: 2 }, { dy: -1, raio: 2 },
+        { dy: 0, raio: 1 }, { dy: 1, raio: 1 }
+    ];
+    for (const { dy, raio } of camadas) {
         for (let dx = -raio; dx <= raio; dx++) {
             for (let dz = -raio; dz <= raio; dz++) {
+                const dist = Math.hypot(dx, dz);
+                if (dist > raio + 0.4) continue; // corta os cantos: redonda
                 if (dx === 0 && dz === 0 && dy < 0) continue;
-                if (Math.abs(dx) === raio && Math.abs(dz) === raio && rng() < 0.6) continue;
+                if (dist > raio - 0.4 && rng() < 0.35) continue; // borda irregular
                 c.por(x + dx, baseY + altura + dy, z + dz, FOLHAS, { persistent_bit: true });
             }
         }
     }
-    c.por(x, baseY + altura + 1, z, FOLHAS, { persistent_bit: true });
+    c.por(x, baseY + altura + 2, z, FOLHAS, { persistent_bit: true });
     for (let i = 0; i < 5; i++) {
         c.por(x + Math.floor((rng() * 2 - 1) * 3), baseY, z + Math.floor((rng() * 2 - 1) * 3),
             "minecraft:pink_petals");
@@ -661,6 +733,38 @@ function construirCaminho(c, x1, z1, x2, z2, baseY, rng) {
             c.caixa(x + dx, baseY, z + dz, x + dx, baseY + 2, z + dz, "minecraft:air");
         }
     }
+}
+
+// Plantação de vila normal (1.4.6): canteiros de terra arada com
+// cultivo, água no meio, cerca de cerejeira em volta com portão,
+// composteira (bancada do fazendeiro) e fardos de feno.
+function construirPlantacao(c, cx, baseY, cz, rng) {
+    const cultivos = ["minecraft:wheat", "minecraft:carrots",
+        "minecraft:potatoes", "minecraft:beetroot"];
+    const cultivo = cultivos[Math.floor(rng() * cultivos.length)];
+    for (let dx = -3; dx <= 3; dx++) {
+        for (let dz = -3; dz <= 3; dz++) {
+            const borda = Math.abs(dx) === 3 || Math.abs(dz) === 3;
+            c.caixa(cx + dx, baseY - 6, cz + dz, cx + dx, baseY - 2, cz + dz, "minecraft:dirt");
+            if (borda) {
+                c.por(cx + dx, baseY - 1, cz + dz, "minecraft:grass_block");
+                if (!(dz === -3 && dx === 0)) {
+                    c.por(cx + dx, baseY, cz + dz, CERCA);
+                } else {
+                    c.por(cx + dx, baseY, cz + dz, "minecraft:cherry_fence_gate");
+                }
+            } else if (dx === 0 && dz === 0) {
+                c.por(cx + dx, baseY - 1, cz + dz, "minecraft:water");
+                c.por(cx + dx, baseY, cz + dz, LAJE);
+            } else {
+                c.por(cx + dx, baseY - 1, cz + dz, "minecraft:farmland");
+                c.por(cx + dx, baseY, cz + dz, cultivo);
+            }
+        }
+    }
+    c.por(cx + 4, baseY, cz + 3, "minecraft:composter");
+    c.por(cx - 4, baseY, cz + 3, "minecraft:hay_block", { pillar_axis: "y" });
+    c.por(cx - 4, baseY + 1, cz + 3, "minecraft:hay_block", { pillar_axis: "y" });
 }
 
 // Chão sólido natural: a plataforma não precisa reescrever.
@@ -750,6 +854,11 @@ function construirVila(dim, candidata, baseY, ilha = false, opcoes = {}) {
     c.por(cx, baseY, cz, "minecraft:water");
     c.por(cx, baseY + 1, cz, CERCA);
     c.por(cx, baseY + 2, cz, "minecraft:lantern", { hanging_bit: false });
+    // Sino da vila (1.4.6) num poste de tronco na borda da praça:
+    // ponto de encontro dos aldeões, igual à vila vanilla.
+    c.por(cx + 4, baseY, cz, TRONCO, { pillar_axis: "y" });
+    c.por(cx + 4, baseY + 1, cz, TRONCO, { pillar_axis: "y" });
+    c.por(cx + 4, baseY + 2, cz, "minecraft:bell");
     for (const [dx, dz] of [[-6, -6], [6, -6], [-6, 6], [6, 6]]) {
         construirPoste(c, cx + dx, baseY, cz + dz);
     }
@@ -764,6 +873,15 @@ function construirVila(dim, candidata, baseY, ilha = false, opcoes = {}) {
             cz + Math.round(Math.sin(ang) * raio), rng);
     }
 
+    // Plantações entre a praça e as casas (antes dos caminhos,
+    // que podem passar na borda sem apagar o canteiro).
+    for (const angFarm of [plano.casas[0].angulo + Math.PI / plano.casas.length,
+                           plano.casas[0].angulo + Math.PI + Math.PI / plano.casas.length]) {
+        construirPlantacao(c,
+            cx + Math.round(Math.cos(angFarm) * 13), baseY,
+            cz + Math.round(Math.sin(angFarm) * 13), rng);
+    }
+
     // Caminhos primeiro, casas por cima: assim o caminho nunca apaga
     // a porta/parede da casa (último bloco na posição vence).
     const posicoes = plano.casas.map((casa) => ({
@@ -773,7 +891,10 @@ function construirVila(dim, candidata, baseY, ilha = false, opcoes = {}) {
     }));
     for (const { casa, hx, hz } of posicoes) {
         const profundidade = casa.modelo === "pequena" || casa.modelo === "torre" ? 5 : 6;
-        const porta = rotacionar(0, -Math.floor(profundidade / 2) - 1, casa.rotacao);
+        const porta = rotacionar(0,
+            casa.modelo === "varanda" ? -Math.floor(profundidade / 2) - 4
+                                      : -Math.floor(profundidade / 2) - 2,
+            casa.rotacao);
         construirCaminho(c,
             cx + Math.round(Math.cos(casa.angulo) * 5),
             cz + Math.round(Math.sin(casa.angulo) * 5),
@@ -784,9 +905,12 @@ function construirVila(dim, candidata, baseY, ilha = false, opcoes = {}) {
             baseY,
             cz + Math.round(Math.sin(casa.angulo) * (casa.raio / 2)));
     }
-    for (const { casa, hx, hz } of posicoes) {
-        construirCasa(c, casa.modelo, hx, baseY, hz, casa.rotacao, rng);
-    }
+    posicoes.forEach(({ casa, hx, hz }, i) => {
+        construirCasa(c, casa.modelo, hx, baseY, hz, casa.rotacao, rng, i);
+    });
+    // Quem mora: aldeão normal quase sempre, Perigo raro (15%).
+    const tipos = sorteioMoradores(candidata.semente, c.nascimentos.length);
+    c.nascimentos.forEach((n, i) => { n.tipo = tipos[i]; });
 
     return c;
 }
@@ -851,16 +975,25 @@ function construirVilaEmFases(dim, candidata, baseY, ilha, aoTerminar, aoFalhar)
 }
 
 function nascerMoradores(dim, construtor, nomeVila) {
-    let nascidos = 0;
+    // Vila normal (1.4.6): aldeões vanilla (villager_v2 é o
+    // aldeão do Bedrock) que reivindicam cama/bancada e ganham
+    // profissão; Perigo só quando o sorteio raro manda.
+    let aldeoes = 0, perigos = 0;
     for (const pos of construtor.nascimentos) {
         try {
-            const perigo = dim.spawnEntity("perigo:villager", pos);
-            try { perigo.nameTag = "Perigo"; } catch (e) {}
-            try { perigo.addTag("vila_perigo"); } catch (e) {}
-            nascidos++;
-        } catch (e) { reportarErro("vila:nascer_perigo", e); }
+            if (pos.tipo === "perigo") {
+                const perigo = dim.spawnEntity("perigo:villager", pos);
+                try { perigo.nameTag = "Perigo"; } catch (e) {}
+                try { perigo.addTag("vila_perigo"); } catch (e) {}
+                perigos++;
+            } else {
+                const aldeao = dim.spawnEntity("minecraft:villager_v2", pos);
+                try { aldeao.addTag("vila_perigo"); } catch (e) {}
+                aldeoes++;
+            }
+        } catch (e) { reportarErro("vila:nascer_morador", e); }
     }
-    return nascidos;
+    return { aldeoes, perigos, total: aldeoes + perigos };
 }
 
 // Tenta gerar a vila de uma região (jogador chegou perto do ponto
@@ -927,7 +1060,7 @@ function tentarGerarVila(dim, regiaoX, regiaoZ) {
                 salvarRegistro();
                 const moradores = nascerMoradores(dim, construtor, nome);
                 for (const p of world.getPlayers()) {
-                    p.sendMessage(`§d§l[Vila do Perigo] §f${nome} construída em (${vila.x}, ${vila.y}, ${vila.z}) — plataforma: ${stats.aplicados} blocos aplicados, ${stats.pulados} pulados, ${stats.falhas} falhas; chão seco ${verificacao.secos}/${verificacao.total}; ${moradores} Perigos morando lá, tudo caiu do caminhão! 🌸`);
+                    p.sendMessage(`§d§l[Vila do Perigo] §f${nome} construída em (${vila.x}, ${vila.y}, ${vila.z}) — plataforma: ${stats.aplicados} blocos aplicados, ${stats.pulados} pulados, ${stats.falhas} falhas; chão seco ${verificacao.secos}/${verificacao.total}; ${moradores.aldeoes} aldeões morando lá${moradores.perigos > 0 ? ` e ${moradores.perigos} Perigo infiltrado` : ""}, tudo caiu do caminhão! 🌸`);
                 }
             },
             (stats, verificacao) => {
@@ -1015,8 +1148,9 @@ function verificarVilasInundadas(dim, player) {
         }
         // Moradores antigos saem para não duplicar com os novos.
         try {
+            for (const tipo of ["perigo:villager", "minecraft:villager_v2"])
             for (const e of dim.getEntities({
-                type: "perigo:villager",
+                type: tipo,
                 location: { x: vila.x, y: baseY, z: vila.z },
                 maxDistance: 48
             })) {
@@ -1033,7 +1167,7 @@ function verificarVilasInundadas(dim, player) {
                 salvarRegistro();
                 const moradores = nascerMoradores(dim, construtor, vila.nome);
                 for (const p of world.getPlayers()) {
-                    p.sendMessage(`§d§l[Vila do Perigo] §f${vila.nome} reconstruída em terra firme (${vila.x}, ${vila.y}, ${vila.z}) — plataforma: ${stats.aplicados} aplicados, ${stats.pulados} pulados, ${stats.falhas} falhas; chão seco ${verificacao.secos}/${verificacao.total}; ${moradores} Perigos de volta, sem inundação! 🌸`);
+                    p.sendMessage(`§d§l[Vila do Perigo] §f${vila.nome} reconstruída em terra firme (${vila.x}, ${vila.y}, ${vila.z}) — plataforma: ${stats.aplicados} aplicados, ${stats.pulados} pulados, ${stats.falhas} falhas; chão seco ${verificacao.secos}/${verificacao.total}; ${moradores.aldeoes} aldeões de volta${moradores.perigos > 0 ? ` e ${moradores.perigos} Perigo infiltrado` : ""}, sem inundação! 🌸`);
                 }
             },
             (stats, verificacao) => {
