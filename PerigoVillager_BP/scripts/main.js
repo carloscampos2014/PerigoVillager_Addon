@@ -1,5 +1,6 @@
 import { world, system, EquipmentSlot, GameMode, ItemStack, BlockPermutation, EnchantmentType } from "@minecraft/server";
 import { ActionFormData, ModalFormData } from "@minecraft/server-ui";
+import { iniciarVilas, listarVilas, vilaConstruidaMaisProxima, vilaPlanejadaMaisProxima } from "./vilas.js";
 
 // Controla erros já reportados para não spammar o chat
 const errosReportados = new Set();
@@ -175,6 +176,9 @@ function reportarErro(contexto, erro) {
         }
     }
 }
+
+// Vilas do Perigo (cerejeira): geração, registro e construção em vilas.js
+iniciarVilas({ reportarErro });
 
 // ==========================================
 // UTILITÁRIO: Coloca/remove bloco de luz invisível nível 15 pela API.
@@ -563,6 +567,11 @@ system.runInterval(() => {
                 : (domosProtecao.size > 0 ? "§7outra dim." : "§7nenhum");
 
             partes.push(`§eMapa §r§fXYZ: §a${px}, ${py}, ${pz}${olhar} §8| §bDomo: ${infoDomo}`);
+            const vilaHud = vilaConstruidaMaisProxima(p) || vilaPlanejadaMaisProxima(p);
+            if (vilaHud) {
+                const nomeVila = vilaHud.vila ? vilaHud.vila.nome : `${vilaHud.candidata.nome} (planejada)`;
+                partes.push(`§d🌸 ${nomeVila}: §f${vilaHud.dist}b §e${direcaoCardeal(vilaHud.dx, vilaHud.dz)}`);
+            }
         }
 
         if (partes.length > 0) {
@@ -1496,7 +1505,8 @@ const LIVRO_GUIA_LINHAS = [
     "§e§lArco e Besta de Fogo: §fA flecha de fogo destrói o monstro que atingir com um raio.",
     "§e§lTotem da Morte: §fSegure na mão principal ou na outra mão para atingir monstros num raio de 15 blocos.",
     "§e§lSuper Destruidor: §fAcione com isqueiro. Você tem 5 segundos para fugir antes da explosão, que abre uma cratera de 10 blocos de raio e 20 de profundidade.",
-    "§e§lMapa dos Domos: §fSegure na mão para ver suas coordenadas e o domo mais próximo ao vivo. Use para abrir o mapa 2D com zoom e todas as coordenadas."
+    "§e§lMapa dos Domos: §fSegure na mão para ver suas coordenadas e o domo mais próximo ao vivo. Use para abrir o mapa 2D com zoom e todas as coordenadas.",
+    "§d§lVilas do Perigo: §fVilas de madeira de cerejeira espalhadas pelo mundo, com Perigos morando e vendendo barato. O Mapa dos Domos mostra a vila construída mais próxima e a próxima vila planejada — voe até lá que ela é construída quando você chegar perto."
 ];
 
 const ESCALAS_MAPA = [25, 50, 100, 250];
@@ -1572,13 +1582,36 @@ function construirGradeMapa(player, escala) {
         }
     }
 
+    // Vilas do Perigo: construídas (§c) e a planejada mais próxima
+    // (§f), sem sobrescrever jogador/domo.
+    if (player.dimension.id === "minecraft:overworld") {
+        const marcarVila = (vx, vz, tipo) => {
+            const dx = vx + 0.5 - player.location.x;
+            const dz = vz + 0.5 - player.location.z;
+            const gx = Math.round(dx / escala);
+            const gz = Math.round(dz / escala);
+            if (Math.abs(gx) <= raioCelulas && Math.abs(gz) <= raioCelulas) {
+                const col = gx + raioCelulas;
+                const row = gz + raioCelulas;
+                if (grade[row][col] === "empty" || grade[row][col] === "pending" || grade[row][col] === "edge") {
+                    grade[row][col] = tipo;
+                }
+            }
+        };
+        for (const vila of listarVilas()) marcarVila(vila.x, vila.z, "vila");
+        const planejada = vilaPlanejadaMaisProxima(player);
+        if (planejada) marcarVila(planejada.candidata.x, planejada.candidata.z, "vila_planejada");
+    }
+
     const cores = {
         empty: "§8■",
         player: "§a■",
         dome: "§b■",
         pending: "§d■",
         player_dome: "§e■",
-        edge: "§6■"
+        edge: "§6■",
+        vila: "§c■",
+        vila_planejada: "§f■"
     };
 
     return grade.map((linha) => linha.map((c) => cores[c]).join("")).join("\n");
@@ -1612,15 +1645,37 @@ function formatarInfoDomoPendente(player, pend, indice) {
     return `§d[P${indice}] §fOverworld §a(${pend.x}, ~, ${pend.z})${aprox} §7• ${dist}b (${dir}) §d• pendente`;
 }
 
+function linhasVilasMapa(player) {
+    const linhas = [];
+    const vilas = listarVilas();
+    if (vilas.length > 0) {
+        linhas.push(`§d§lVilas do Perigo (${vilas.length}):`);
+        for (const vila of vilas) {
+            if (player.dimension.id !== "minecraft:overworld") {
+                linhas.push(`§d🌸 §f${vila.nome} §a(${vila.x}, ${vila.y}, ${vila.z}) §7• outra dim.`);
+            } else {
+                const dx = vila.x + 0.5 - player.location.x;
+                const dz = vila.z + 0.5 - player.location.z;
+                const dist = Math.floor(Math.hypot(dx, dz));
+                linhas.push(`§d🌸 §f${vila.nome} §a(${vila.x}, ${vila.y}, ${vila.z}) §7• ${dist}b (${direcaoCardeal(dx, dz)})`);
+            }
+        }
+    }
+    const planejada = vilaPlanejadaMaisProxima(player);
+    if (planejada) {
+        linhas.push(`§f🌸 §f${planejada.candidata.nome} (planejada) §a(${planejada.candidata.x}, ~, ${planejada.candidata.z}) §7• ${planejada.dist}b (${direcaoCardeal(planejada.dx, planejada.dz)}) §7• voe até lá para gerar`);
+    }
+    return linhas;
+}
+
 function enviarListaDomosChat(player) {
     const px = Math.floor(player.location.x);
     const py = Math.floor(player.location.y);
     const pz = Math.floor(player.location.z);
     player.sendMessage(`§b§l[Mapa dos Domos] §fSua posição: §a(${px}, ${py}, ${pz}) §7[${nomeDimensao(player.dimension.id)}]`);
     const pendentes = listarDomosPendentes();
-    if (domosProtecao.size === 0 && pendentes.length === 0) {
+    if (domosProtecao.size === 0 && pendentes.length === 0 && listarVilas().length === 0) {
         player.sendMessage("§7Nenhum domo registrado no mundo.");
-        return;
     }
     let i = 1;
     for (const [, domo] of domosProtecao) {
@@ -1635,6 +1690,7 @@ function enviarListaDomosChat(player) {
             j++;
         }
     }
+    for (const linha of linhasVilasMapa(player)) player.sendMessage(linha);
 }
 
 function abrirMapaDomos(player, escala = 50) {
@@ -1654,11 +1710,12 @@ function abrirMapaDomos(player, escala = 50) {
         construirGradeMapa(player, escala),
         "§7S ↓  |  ← O / L →",
         "§a■ §7Você   §b■ §7Domo   §d■ §7Pendente   §6■ §7Fora da borda   §e■ §7No domo",
+        "§c■ §7Vila do Perigo   §f■ §7Vila planejada",
         ""
     ];
 
     const pendentes = listarDomosPendentes();
-    if (domosProtecao.size === 0 && pendentes.length === 0) {
+    if (domosProtecao.size === 0 && pendentes.length === 0 && listarVilas().length === 0) {
         linhas.push("§7Nenhum domo registrado no mundo.");
     } else {
         if (domosProtecao.size > 0) {
@@ -1678,6 +1735,7 @@ function abrirMapaDomos(player, escala = 50) {
             }
         }
     }
+    linhas.push(...linhasVilasMapa(player));
 
     const form = new ActionFormData()
         .title("Mapa dos Domos")

@@ -86,6 +86,18 @@ O Perigo oferece trocas extremamente baratas porque os itens... bem, você sabe 
 
 ---
 
+## Vilas do Perigo 🌸
+
+Vilas de **madeira de cerejeira** espalhadas pelo mundo, com Perigos morando nelas e vendendo tudo barato (caiu do caminhão, né).
+
+- **Várias pelo mundo**: cada região de 1792×1792 blocos tem 65% de chance de ter uma vila, sempre a pelo menos ~1500 blocos uma da outra.
+- **Geração ao chegar perto**: a vila é construída quando você chega perto do ponto sorteado, em terreno plano de planície/bosque de cerejeira (e biomas vizinhos), sem construir por cima de água, lava ou construção existente.
+- **Estrutura**: praça central com fonte, caminhos de cascalho, postes com lamparina, cerejeiras decorativas e 5 a 9 casas de 4 modelos (casa pequena, casa com varanda, lojinha do Perigo e torre de observação), todas de cerejeira e viradas para a praça.
+- **Moradores**: um Perigo por casa (dois na lojinha), com as trocas baratas de sempre.
+- **Mapa**: o Mapa dos Domos mostra as vilas já construídas (§c■) e a próxima vila planejada (§f■) — voe até o ponto indicado que ela nasce quando você chegar perto.
+
+---
+
 ## Idiomas Suportados
 
 `pt_BR` · `en_US` · `es_ES` · `es_MX`
