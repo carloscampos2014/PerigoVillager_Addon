@@ -91,10 +91,10 @@ O Perigo oferece trocas extremamente baratas porque os itens... bem, você sabe 
 Vilas de **madeira de cerejeira** espalhadas pelo mundo, com Perigos morando nelas e vendendo tudo barato (caiu do caminhão, né).
 
 - **Várias pelo mundo**: cada região de 1792×1792 blocos tem 65% de chance de ter uma vila, sempre a pelo menos ~1500 blocos uma da outra.
-- **Geração ao chegar perto**: a vila é construída quando você chega perto do ponto sorteado, em terreno plano de planície/bosque de cerejeira (e biomas vizinhos), sem construir por cima de água, lava ou construção existente.
+- **Geração ao chegar perto**: a vila é construída quando você chega perto do ponto sorteado e **gera o próprio terreno** (1.4.4): plataforma de terra de raio 42 com borda em rampa e grama por cima — se o ponto cair em lago ou mar, vira uma ilha. Só construção existente no caminho desloca o ponto.
 - **Estrutura**: praça central com fonte, caminhos de cascalho, postes com lamparina, cerejeiras decorativas e 5 a 9 casas de 4 modelos (casa pequena, casa com varanda, lojinha do Perigo e torre de observação), todas de cerejeira e viradas para a praça.
 - **Moradores**: um Perigo por casa (dois na lojinha), com as trocas baratas de sempre.
-- **Mapa**: o Mapa dos Domos mostra as vilas já construídas (§c■) e a próxima vila planejada (§f■) — voe até o ponto indicado que ela nasce quando você chegar perto. Se o ponto cair no mar ou em terreno ruim, o marcador muda para o próximo ponto da região e você é avisado no chat com o motivo (ex.: `agua 80%`, `desnivel 18`). A checagem é por maioria e por lote (1.4.3): colina, praia na borda e rio cortando a área não impedem a vila, mas lote de casa/praça dentro de lago faz o ponto mudar para terra firme, e o piso nasce acima do nível da água — nada de vila inundada nem telhado com buraco.
+- **Mapa**: o Mapa dos Domos mostra as vilas já construídas (§c■) e a próxima vila planejada (§f■) — voe até o ponto indicado que ela nasce quando você chegar perto. Se o ponto cair no mar ou em terreno ruim, o marcador muda para o próximo ponto da região e você é avisado no chat com o motivo (ex.: `agua 80%`, `desnivel 18`). Desde a 1.4.4 cada mundo sorteia um sal próprio, então vilas nascem em lugares diferentes em cada mundo (mundo antigo mantém os lugares já planejados), e vila antiga inundada é reconstruída sobre a plataforma ao chegar perto dela.
 
 ---
 

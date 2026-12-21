@@ -61,8 +61,13 @@ export function regiaoDe(x, z) {
 // Ponto candidato da região, ou null se a região não tem vila
 // (chance determinística). `tentativa` desloca o ponto em anéis ao
 // redor do candidato original quando o terreno não serve.
-export function candidataDaRegiao(regiaoX, regiaoZ, tentativa = 0) {
-    const rng = rngDaSemente(hashRegiao(regiaoX, regiaoZ));
+// `sal` é o sal do mundo (1.4.4): sorteado na primeira carga e
+// guardado em dynamic property, para mundos diferentes terem
+// vilas em lugares/nomes/modelos diferentes — antes era só a
+// coordenada da região e todo mundo tinha vila no mesmo ponto.
+// sal 0 = comportamento legado (mundos que já tinham registro).
+export function candidataDaRegiao(regiaoX, regiaoZ, tentativa = 0, sal = 0) {
+    const rng = rngDaSemente(hashRegiao(regiaoX, regiaoZ, sal));
     if (rng() >= CHANCE_REGIAO_COM_VILA) return null;
     const centroX = regiaoX * TAMANHO_REGIAO_VILA + TAMANHO_REGIAO_VILA / 2;
     const centroZ = regiaoZ * TAMANHO_REGIAO_VILA + TAMANHO_REGIAO_VILA / 2;
@@ -75,7 +80,7 @@ export function candidataDaRegiao(regiaoX, regiaoZ, tentativa = 0) {
         // região em todas as direções, cada vez mais longe do ponto
         // original (112, 158, 194, ... até ~549 blocos na 24ª), para
         // achar terra firme mesmo se o candidato nasceu no mar.
-        const rngTentativa = rngDaSemente(hashRegiao(regiaoX, regiaoZ, 12345));
+        const rngTentativa = rngDaSemente(hashRegiao(regiaoX, regiaoZ, 12345 + sal));
         const ang = rngTentativa() * Math.PI * 2 + tentativa * 2.399963; // ângulo áureo
         const dist = 112 * Math.sqrt(tentativa);
         x += Math.floor(Math.cos(ang) * dist);
@@ -87,8 +92,8 @@ export function candidataDaRegiao(regiaoX, regiaoZ, tentativa = 0) {
         tentativa,
         x,
         z,
-        nome: NOMES_VILAS[hashRegiao(regiaoX, regiaoZ, 99) % NOMES_VILAS.length],
-        semente: hashRegiao(regiaoX, regiaoZ, 7)
+        nome: NOMES_VILAS[hashRegiao(regiaoX, regiaoZ, 99 + sal) % NOMES_VILAS.length],
+        semente: hashRegiao(regiaoX, regiaoZ, 7 + sal)
     };
 }
 
@@ -243,6 +248,39 @@ export function avaliarAmostras(amostras, opcoes = {}) {
     }
     const aguas = carregadas.filter(ehAgua).length;
     const pctAgua = Math.round((aguas / carregadas.length) * 100);
+    // 1.4.4: com terraplanagem a vila gera o próprio terreno
+    // (plataforma/ilha), então água, bioma e lote molhado não
+    // rejeitam mais — mar vira ilha, lago vira aterro. Só rejeita
+    // construção de verdade no caminho (não atropelar o jogador)
+    // e paredão extremo. baseY nasce acima da superfície da água
+    // (amostra de água traz o Y do primeiro bloco livre acima
+    // dela; +2 põe o chão da praça 1 bloco acima da água).
+    if (opcoes.terraformar) {
+        if ((opcoes.sinaisConstrucao || 0) >= 3) {
+            return { ok: false, motivo: "rejeitar", detalhe: `construcao perto (${opcoes.sinaisConstrucao} sinais)` };
+        }
+        const alturasTerra = carregadas.filter((a) => !ehAgua(a)).map((a) => a.y).sort((a, b) => a - b);
+        const niveis = carregadas.filter(ehAgua)
+            .map((a) => (typeof a === "object" ? a.y : null))
+            .filter((y) => Number.isFinite(y));
+        let baseY = alturasTerra.length > 0
+            ? alturasTerra[Math.floor(alturasTerra.length / 2)]
+            : 64;
+        if (niveis.length > 0) baseY = Math.max(baseY, Math.max(...niveis) + 2);
+        let desnivel = 0;
+        if (alturasTerra.length > 4) {
+            const p10 = alturasTerra[Math.floor(alturasTerra.length * 0.1)];
+            const p90 = alturasTerra[Math.min(alturasTerra.length - 1, Math.floor(alturasTerra.length * 0.9))];
+            desnivel = p90 - p10;
+            if (desnivel > 24) {
+                return { ok: false, motivo: "rejeitar", detalhe: `desnivel ${desnivel}` };
+            }
+        }
+        return {
+            ok: true, baseY, ilha: pctAgua > 25,
+            detalhe: `terraformar agua ${pctAgua}% desnivel ${desnivel}`
+        };
+    }
     if (pctAgua > 50) {
         return { ok: false, motivo: "rejeitar", detalhe: `agua ${pctAgua}%` };
     }
@@ -317,4 +355,42 @@ export function avaliarAmostras(amostras, opcoes = {}) {
         return { ok: false, motivo: "rejeitar", detalhe: `construcao perto (${opcoes.sinaisConstrucao} sinais)` };
     }
     return { ok: true, baseY, detalhe: `agua ${pctAgua}% desnivel ${desnivel}` };
+}
+
+// ---------- Plataforma de terreno (1.4.4, pura) ----------
+// A vila não procura mais terra perfeita: ela GERA o terreno.
+// planoPlataforma devolve as colunas de um disco de raio 42:
+// núcleo plano (raio <= 36, topo em baseY-1, onde ficam praça,
+// caminhos e casas — casa mais longe fica a raio 28 + meia casa)
+// e borda em rampa suave (36..42, topo descendo 1 a cada 2 de
+// raio) para parecer colina/ilha natural, não cilindro. A borda
+// tem jitter determinístico de +-1 no raio para não ser um
+// círculo perfeito. topo é relativo ao baseY (piso das casas).
+export const RAIO_PLATAFORMA_VILA = 42;
+export const RAIO_NUCLEO_PLATAFORMA = 36;
+
+export function planoPlataforma() {
+    const colunas = [];
+    for (let dx = -RAIO_PLATAFORMA_VILA; dx <= RAIO_PLATAFORMA_VILA; dx++) {
+        for (let dz = -RAIO_PLATAFORMA_VILA; dz <= RAIO_PLATAFORMA_VILA; dz++) {
+            const dist = Math.hypot(dx, dz);
+            const jitter = (hashRegiao(dx, dz, 4242) % 3) - 1; // -1, 0 ou 1
+            if (dist > RAIO_PLATAFORMA_VILA + jitter) continue;
+            const topo = dist <= RAIO_NUCLEO_PLATAFORMA
+                ? -1
+                : -1 - Math.floor((dist - RAIO_NUCLEO_PLATAFORMA) / 2);
+            colunas.push({ dx, dz, dist, topo });
+        }
+    }
+    return colunas;
+}
+
+// Profundidade de preenchimento abaixo do topo da coluna. Em
+// terra, 5 bastam (o resto já é chão e a aplicação condicional
+// pula bloco sólido). Na água (ilha), o centro desce até 22 e a
+// borda até 8: o fundo vira um cone que mergulha na água em vez
+// de uma laje flutuando com parede vertical.
+export function profundidadePlataforma(dist, ilha) {
+    if (!ilha) return 5;
+    return Math.max(8, 22 - Math.floor(dist / 3));
 }
