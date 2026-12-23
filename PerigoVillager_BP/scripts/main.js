@@ -904,7 +904,10 @@ system.run(() => {
 // ==========================================
 // Na PRIMEIRA carga do mundo com o addon (mundo novo ou addon
 // adicionado num mundo existente), cria 10 domos de proteção:
-// - 1 perto do spawn (só UM!)
+// - 1 OBRIGATÓRIO no spawn (1.5.2): a 8-24 blocos do ponto de
+//   nascimento, então o spawn nasce DENTRO do raio de 64 do domo.
+//   Antes era 20-100 blocos (spawn podia ficar fora do domo) e se
+//   o ponto caísse na água ele ficava pendente para sempre.
 // - 7 em biomas onde vila nasce (planície, deserto, savana, taiga,
 //   taiga nevada) — aproximação: o script do Bedrock não tem como
 //   localizar vilas de verdade, então sorteia nesses biomas.
@@ -919,6 +922,7 @@ system.run(() => {
 // carregar (quando alguém chegar perto), sem duplicar.
 const PROP_DOMOS_INICIAIS = "domos_iniciais_gerados";
 const PROP_DOMOS_PENDENTES = "domos_iniciais_pendentes";
+const PROP_DOMO_SPAWN = "domo_spawn_obrigatorio";
 const BIOMAS_VILA = ["plains", "desert", "savanna", "taiga", "snowy_plains"];
 
 function sortearPontoDomo(spawn, distMin, distMax) {
@@ -948,7 +952,10 @@ function encontrarChaoDomo(dim, x, z) {
         for (let y = 320; y > -60; y--) {
             const b = dim.getBlock({ x, y, z });
             if (!b) return null;
-            if (b.typeId === "minecraft:water" || b.typeId === "minecraft:lava") return null;
+            // -1 = superfície é água/lava: trocar de ponto (antes
+            // retornava null igual a chunk descarregado e o domo
+            // ficava pendente para sempre).
+            if (b.typeId === "minecraft:water" || b.typeId === "minecraft:lava") return -1;
             if (b.isAir) continue;
             if (b.typeId === "minecraft:snow_layer" || b.typeId === "minecraft:snow") continue;
             if (b.typeId.endsWith("_leaves") || b.typeId === "minecraft:leaves" || b.typeId === "minecraft:leaves2") continue;
@@ -973,7 +980,27 @@ function colocarDomoInicial(dim, x, y, z) {
 
 function gerarDomosIniciais() {
     try {
-        if (world.getDynamicProperty(PROP_DOMOS_INICIAIS)) return;
+        if (world.getDynamicProperty(PROP_DOMOS_INICIAIS)) {
+            // Mundo antigo (1.5.2): se nenhum domo cobre o spawn,
+            // agenda o domo obrigatório uma única vez. Se o jogador
+            // quebrar o bloco depois, não recria.
+            if (!world.getDynamicProperty(PROP_DOMO_SPAWN)) {
+                const spawn = world.getDefaultSpawnLocation();
+                const cobre = [...domosProtecao.values()].some((d) =>
+                    d.dim === "minecraft:overworld" &&
+                    Math.hypot(d.x - spawn.x, d.z - spawn.z) <= 64);
+                let pendentes = [];
+                try { pendentes = JSON.parse(world.getDynamicProperty(PROP_DOMOS_PENDENTES) || "[]"); } catch (e) {}
+                if (cobre) {
+                    world.setDynamicProperty(PROP_DOMO_SPAWN, true);
+                } else if (!pendentes.some((q) => q.tipo === "spawn")) {
+                    const ponto = sortearPontoDomo(spawn, 8, 24);
+                    pendentes.push({ x: ponto.x, z: ponto.z, tipo: "spawn" });
+                    world.setDynamicProperty(PROP_DOMOS_PENDENTES, JSON.stringify(pendentes));
+                }
+            }
+            return;
+        }
         // Marca ANTES de gerar: se algo falhar no meio, a fila de
         // pendentes (persistida) continua o trabalho depois.
         world.setDynamicProperty(PROP_DOMOS_INICIAIS, true);
@@ -984,7 +1011,7 @@ function gerarDomosIniciais() {
             let ponto = null;
             for (let tentativa = 0; tentativa < 40 && !ponto; tentativa++) {
                 const cand = tipo === "spawn"
-                    ? sortearPontoDomo(spawn, 20, 100)
+                    ? sortearPontoDomo(spawn, 8, 24)
                     : sortearPontoDomo(spawn, 300, 2500);
                 const longe = escolhidos.every((p) => Math.hypot(p.x - cand.x, p.z - cand.z) >= 150);
                 if (longe) ponto = cand;
@@ -1020,7 +1047,32 @@ system.runInterval(() => {
             }
             const y = encontrarChaoDomo(dim, x, z);
             if (y === null) { restantes.push(p); continue; } // chunk ainda não carregado
+            if (y === -1) {
+                // Caiu na água/lava: sorteia outro ponto (o do spawn
+                // sempre a 8-24 blocos, para o spawn ficar dentro
+                // do domo). Depois de muitas tentativas, coloca no
+                // próprio ponto do spawn — obrigatório é obrigatório.
+                const tentativas = (p.tentativas || 0) + 1;
+                const spawn = world.getDefaultSpawnLocation();
+                if (p.tipo === "spawn" && tentativas > 60) {
+                    if (colocarDomoInicial(dim, Math.floor(spawn.x), Math.floor(spawn.y), Math.floor(spawn.z))) {
+                        world.setDynamicProperty(PROP_DOMO_SPAWN, true);
+                        for (const pl of world.getPlayers()) {
+                            pl.sendMessage(`§b§l[Domo] §fDomo de proteção criado no spawn (${Math.floor(spawn.x)}, ${Math.floor(spawn.y)}, ${Math.floor(spawn.z)})!`);
+                        }
+                    } else {
+                        restantes.push({ ...p, tentativas });
+                    }
+                    continue;
+                }
+                const novo = p.tipo === "spawn"
+                    ? sortearPontoDomo(spawn, 8, 24)
+                    : sortearPontoDomo(spawn, 300, 2500);
+                restantes.push({ x: novo.x, z: novo.z, tipo: p.tipo, tentativas });
+                continue;
+            }
             if (colocarDomoInicial(dim, x, y, z)) {
+                if (p.tipo === "spawn") world.setDynamicProperty(PROP_DOMO_SPAWN, true);
                 for (const pl of world.getPlayers()) {
                     pl.sendMessage(`§b§l[Domo] §fDomo de proteção criado em (${x}, ${y}, ${z})!`);
                 }

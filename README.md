@@ -38,7 +38,7 @@ Ao ser consumida, aplica 11 efeitos por 3 horas: Regeneração, Absorção, Resi
 As âncoras são **compartilhadas**: qualquer jogador com o amuleto pode teleportar para qualquer âncora colocada no mundo, por qualquer jogador. Use o amuleto para abrir o menu de âncoras (teleportar, renomear ou remover). Quebrar o bloco da âncora remove ela para todo mundo.
 
 ### Domo de Proteção (`calca14:domo_protecao`)
-Ao criar o mundo com o addon, **10 domos já nascem espalhados**: 1 perto do spawn, 7 em regiões onde vilas nascem e 2 em lugares aleatórios. Dentro do domo (raio de 64 blocos) os monstros morrem na hora e os jogadores sem os poderes do Superman ganham visão noturna. Quebrar o bloco do domo desativa ele.
+Ao criar o mundo com o addon, **10 domos já nascem espalhados**: 1 obrigatório no spawn (a 8–24 blocos, cobrindo o ponto de nascimento), 7 em regiões onde vilas nascem e 2 em lugares aleatórios. Dentro do domo (raio de 64 blocos) os monstros morrem na hora e os jogadores sem os poderes do Superman ganham visão noturna. Quebrar o bloco do domo desativa ele.
 
 ---
 
