@@ -11,7 +11,10 @@ export const CHANCE_REGIAO_COM_VILA = 0.65;
 export const DISTANCIA_MINIMA_VILAS = 1500;
 export const DISTANCIA_MINIMA_SPAWN = 256;
 export const RAIO_GERACAO_VILA = 110; // jogador a até 110 blocos dispara a tentativa
-export const MAX_TENTATIVAS_REGIAO = 24; // pontos alternativos se o terreno não servir (ex.: candidato no mar)
+export const MAX_TENTATIVAS_REGIAO = 24;
+export const CHANCE_VILA_PERTO_SPAWN = 0.5; // chance média: metade dos mundos
+export const DISTANCIA_VILA_SPAWN_MIN = 384;
+export const DISTANCIA_VILA_SPAWN_MAX = 704; // pontos alternativos se o terreno não servir (ex.: candidato no mar)
 
 const NOMES_VILAS = [
     "Vila do Perigo",
@@ -94,6 +97,36 @@ export function candidataDaRegiao(regiaoX, regiaoZ, tentativa = 0, sal = 0) {
         z,
         nome: NOMES_VILAS[hashRegiao(regiaoX, regiaoZ, 99 + sal) % NOMES_VILAS.length],
         semente: hashRegiao(regiaoX, regiaoZ, 7 + sal)
+    };
+}
+
+// Vila perto do spawn (1.5.1): além das vilas de região, cada
+// mundo tem chance média (50%, determinística pelo sal do mundo)
+// de ter UMA vila a 384-704 blocos do spawn — perto o bastante
+// para achar no começo do jogo pelo marcador do mapa, longe o
+// bastante para não nascer em cima do jogador. Tentativas
+// alternativas giram em espiral curta ao redor do ponto sorteado.
+export function candidataPertoSpawn(spawnX, spawnZ, tentativa = 0, sal = 0) {
+    const rng = rngDaSemente(hashRegiao(7919, 104729, sal));
+    if (rng() >= CHANCE_VILA_PERTO_SPAWN) return null;
+    const angulo = rng() * Math.PI * 2;
+    const distancia = DISTANCIA_VILA_SPAWN_MIN +
+        Math.floor(rng() * (DISTANCIA_VILA_SPAWN_MAX - DISTANCIA_VILA_SPAWN_MIN));
+    let x = Math.round(spawnX + Math.cos(angulo) * distancia);
+    let z = Math.round(spawnZ + Math.sin(angulo) * distancia);
+    if (tentativa > 0) {
+        const ang = angulo + tentativa * 2.399963;
+        const dist = 96 * Math.sqrt(tentativa);
+        x += Math.floor(Math.cos(ang) * dist);
+        z += Math.floor(Math.sin(ang) * dist);
+    }
+    return {
+        pertoSpawn: true,
+        tentativa,
+        x,
+        z,
+        nome: NOMES_VILAS[hashRegiao(7919, 104729, 99 + sal) % NOMES_VILAS.length],
+        semente: hashRegiao(7919, 104729, 7 + sal)
     };
 }
 
