@@ -56,6 +56,7 @@ import { world, system, BlockPermutation, ItemStack } from "@minecraft/server";
 import {
     avaliarAmostras,
     candidataDaRegiao,
+    candidataPertoSpawn,
     planoDaVila,
     planoPlataforma,
     sorteioMoradores,
@@ -156,6 +157,28 @@ function regiaoJaResolvida(regiaoX, regiaoZ) {
     return reg.vilas.some((v) => v.regiaoX === regiaoX && v.regiaoZ === regiaoZ);
 }
 
+// Vila perto do spawn (1.5.1): resolvida se já foi construída,
+// rejeitada, ou se já existe vila construída a menos de 1000
+// blocos do spawn (mundo antigo que já achou a dele).
+function spawnJaResolvido() {
+    const reg = carregarRegistro();
+    if (reg.rejeitadas.includes("spawn")) return true;
+    if (reg.vilas.some((v) => v.pertoSpawn)) return true;
+    const spawn = world.getDefaultSpawnLocation();
+    return reg.vilas.some((v) => Math.hypot(v.x - spawn.x, v.z - spawn.z) < 1000);
+}
+
+function candidataSpawnAtual() {
+    if (spawnJaResolvido()) return null;
+    const spawn = world.getDefaultSpawnLocation();
+    return candidataPertoSpawn(spawn.x, spawn.z, tentativaAtualSpawn(), salMundo);
+}
+
+function tentativaAtualSpawn() {
+    const t = carregarRegistro().tentativas["spawn"];
+    return Number.isInteger(t) && t >= 0 && t < MAX_TENTATIVAS_REGIAO ? t : 0;
+}
+
 function longeDeTudo(x, z) {
     const spawn = world.getDefaultSpawnLocation();
     if (Math.hypot(x - spawn.x, z - spawn.z) < DISTANCIA_MINIMA_SPAWN) return false;
@@ -191,6 +214,12 @@ export function vilaPlanejadaMaisProxima(player) {
     if (player.dimension.id !== "minecraft:overworld") return null;
     const { regiaoX, regiaoZ } = regiaoDe(player.location.x, player.location.z);
     let melhor = null;
+    const candSpawn = candidataSpawnAtual();
+    if (candSpawn) {
+        const dx = candSpawn.x + 0.5 - player.location.x;
+        const dz = candSpawn.z + 0.5 - player.location.z;
+        melhor = { candidata: candSpawn, dist: Math.floor(Math.hypot(dx, dz)), dx, dz };
+    }
     for (let rx = regiaoX - 2; rx <= regiaoX + 2; rx++) {
         for (let rz = regiaoZ - 2; rz <= regiaoZ + 2; rz++) {
             if (regiaoJaResolvida(rx, rz)) continue;
@@ -889,18 +918,27 @@ function nascerEntidadesEstrutura(dim, construtor) {
 // bug da vila no mar: o primeiro alternativo longe travava tudo) —
 // ele fica como próximo destino e os demais pontos carregados ainda
 // são avaliados nesta passada.
-function tentarGerarVila(dim, regiaoX, regiaoZ) {
-    const chave = `${regiaoX},${regiaoZ}`;
-    if (regioesEmConstrucao.has(chave) || regiaoJaResolvida(regiaoX, regiaoZ)) return;
+function tentarGerarVila(dim, regiaoX, regiaoZ, pertoSpawn = false) {
+    const chave = pertoSpawn ? "spawn" : `${regiaoX},${regiaoZ}`;
+    if (regioesEmConstrucao.has(chave)) return;
+    if (pertoSpawn ? spawnJaResolvido() : regiaoJaResolvida(regiaoX, regiaoZ)) return;
     const reg = carregarRegistro();
     let primeiroEsperar = null;
     let ultimoRejeitado = null;
     let ultimoMotivo = "";
     const motivos = {};
-    for (let tentativa = tentativaAtual(regiaoX, regiaoZ); tentativa < MAX_TENTATIVAS_REGIAO; tentativa++) {
-        const candidata = candidataDaRegiao(regiaoX, regiaoZ, tentativa, salMundo);
-        if (!candidata) return; // região sem vila
-        if (!longeDeTudo(candidata.x, candidata.z)) {
+    const spawnLoc = world.getDefaultSpawnLocation();
+    for (let tentativa = pertoSpawn ? tentativaAtualSpawn() : tentativaAtual(regiaoX, regiaoZ); tentativa < MAX_TENTATIVAS_REGIAO; tentativa++) {
+        const candidata = pertoSpawn
+            ? candidataPertoSpawn(spawnLoc.x, spawnLoc.z, tentativa, salMundo)
+            : candidataDaRegiao(regiaoX, regiaoZ, tentativa, salMundo);
+        if (!candidata) return; // região/mundo sem vila neste sorteio
+        // Vila do spawn é perto de propósito: só não pode encostar
+        // em outra vila já construída.
+        const longeOk = pertoSpawn
+            ? carregarRegistro().vilas.every((v) => Math.hypot(candidata.x - v.x, candidata.z - v.z) >= 512)
+            : longeDeTudo(candidata.x, candidata.z);
+        if (!longeOk) {
             ultimoRejeitado = candidata;
             ultimoMotivo = "perto do spawn/outra vila";
             motivos[ultimoMotivo] = (motivos[ultimoMotivo] || 0) + 1;
@@ -931,7 +969,10 @@ function tentarGerarVila(dim, regiaoX, regiaoZ) {
             // terraformada só vira true depois da verificação seca:
             // se a plataforma falhar, a checagem de inundada tenta
             // reconstruir quando um jogador chegar perto.
-            regiaoX, regiaoZ, terraformada: false, semente: candidata.semente
+            regiaoX: pertoSpawn ? regiaoDe(candidata.x, candidata.z).regiaoX : regiaoX,
+            regiaoZ: pertoSpawn ? regiaoDe(candidata.x, candidata.z).regiaoZ : regiaoZ,
+            pertoSpawn: !!pertoSpawn,
+            terraformada: false, semente: candidata.semente
         };
         reg.vilas.push(vila);
         salvarRegistro();
@@ -962,11 +1003,13 @@ function tentarGerarVila(dim, regiaoX, regiaoZ) {
     if (primeiroEsperar !== null) {
         // Ainda há ponto(s) sem chunk carregado para conferir: o
         // marcador passa a apontar para o primeiro deles.
-        const anterior = tentativaAtual(regiaoX, regiaoZ);
+        const anterior = pertoSpawn ? tentativaAtualSpawn() : tentativaAtual(regiaoX, regiaoZ);
         if (primeiroEsperar !== anterior) {
             reg.tentativas[chave] = primeiroEsperar;
             salvarRegistro();
-            const proxima = candidataDaRegiao(regiaoX, regiaoZ, primeiroEsperar, salMundo);
+            const proxima = pertoSpawn
+                ? candidataPertoSpawn(spawnLoc.x, spawnLoc.z, primeiroEsperar, salMundo)
+                : candidataDaRegiao(regiaoX, regiaoZ, primeiroEsperar, salMundo);
             if (proxima && ultimoRejeitado) {
                 for (const p of world.getPlayers()) {
                     p.sendMessage(`§d§l[Vila do Perigo] §fO ponto da ${proxima.nome} não servia (${ultimoMotivo}). Novo ponto marcado no mapa: (${proxima.x}, ${proxima.z}) 🌸`);
@@ -1081,6 +1124,10 @@ export function iniciarVilas(opcoes) {
             for (const player of world.getPlayers()) {
                 if (!player.isValid() || player.dimension.id !== "minecraft:overworld") continue;
                 verificarVilasInundadas(dim, player);
+                const candSpawn = candidataSpawnAtual();
+                if (candSpawn && Math.hypot(player.location.x - candSpawn.x, player.location.z - candSpawn.z) <= RAIO_GERACAO_VILA + 50) {
+                    tentarGerarVila(dim, 0, 0, true);
+                }
                 const { regiaoX, regiaoZ } = regiaoDe(player.location.x, player.location.z);
                 for (let rx = regiaoX - 1; rx <= regiaoX + 1; rx++) {
                     for (let rz = regiaoZ - 1; rz <= regiaoZ + 1; rz++) {
