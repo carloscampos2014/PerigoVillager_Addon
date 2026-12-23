@@ -35,29 +35,33 @@
 // - O registro (vilas construídas + regiões rejeitadas) fica numa
 //   dynamic property do mundo: recarregar o mundo não duplica nem
 //   reconstrói vila nenhuma.
-// - A vila é construída bloco a bloco via código (sem template
-//   .mcstructure): praça central, caminhos de cascalho, postes com
-//   lamparina, cerejeiras decorativas e 5 a 9 casas de 4 modelos
-//   (pequena, com varanda, lojinha do Perigo e torre de observação),
-//   todas de madeira de cerejeira, viradas para a praça. Vila
-//   normal (1.4.6): aldeões vanilla moram nas casas (cama, bancada
-//   de trabalho, sino na praça, plantação), e o Perigo é raro —
-//   15% por morador.
+// - A vila é construída bloco a bloco via código, mas as casas não
+//   são mais desenhadas pelo código (1.5.0): são as estruturas que
+//   o Carlos construiu à mão no mundo modelo (Casa Pequena, Casa
+//   Ferreiro e Igreja), convertidas para dados em
+//   estruturas-dados.js pelo gerar_estruturas.py — o GitHub App não
+//   escreve .mcstructure binário. Igreja no centro com a praça em
+//   frente (sul), 6 casas em anel alternando os dois modelos,
+//   frente virada para o centro, caminhos de cascalho até a porta,
+//   sino e postes na praça, cerejeiras decorativas. Conteúdo dos
+//   baús/fornos e entidades dos modelos (almofadas, gato da igreja)
+//   vêm junto; aldeões de dentro dos modelos NÃO (morador nasce
+//   pelo sorteio: aldeão vanilla quase sempre, Perigo raro 15%).
 // - Os blocos são colocados numa fila (400 por tick) para não travar
 //   o jogo de uma vez; os Perigos nascem no fim da construção.
 // - O Mapa dos Domos mostra as vilas construídas e a vila planejada
 //   mais próxima (ainda não gerada), igual aos domos pendentes.
 
-import { world, system, BlockPermutation } from "@minecraft/server";
+import { world, system, BlockPermutation, ItemStack } from "@minecraft/server";
 import {
     avaliarAmostras,
     candidataDaRegiao,
     planoDaVila,
-    planoEscadaPorta,
-    planoJanelas,
     planoPlataforma,
-    planoTelhado,
     sorteioMoradores,
+    girarPontoEstrutura,
+    girarVetorEstrutura,
+    girarEstadosBloco,
     profundidadePlataforma,
     regiaoDe,
     rngDaSemente,
@@ -67,6 +71,7 @@ import {
     MAX_TENTATIVAS_REGIAO,
     RAIO_GERACAO_VILA
 } from "./vilas-logica.js";
+import { ESTRUTURAS } from "./estruturas-dados.js";
 
 const PROP_VILAS = "vilas_perigo_registro";
 const PROP_SAL = "vilas_perigo_sal_mundo";
@@ -371,7 +376,9 @@ class Construtor {
     constructor(dim) {
         this.dim = dim;
         this.blocos = new Map(); // "x,y,z" -> [x,y,z,id,estados]
-        this.nascimentos = [];   // posições dos Perigos moradores
+        this.nascimentos = [];   // posições dos moradores (sorteio)
+        this.recipientes = [];   // baús/fornos das estruturas p/ preencher
+        this.entidadesEstrutura = []; // almofadas/gato dos modelos
     }
     por(x, y, z, id, estados, condicional) {
         // condicional "preencher": só coloca se o bloco atual não
@@ -446,238 +453,95 @@ class Construtor {
 const TABUA = "minecraft:cherry_planks";
 const TRONCO = "minecraft:cherry_log";
 const TRONCO_DESCASCADO = "minecraft:stripped_cherry_log";
-const ESCADA = "minecraft:cherry_stairs";
-const LAJE = "minecraft:cherry_slab";
 const CERCA = "minecraft:cherry_fence";
 const FOLHAS = "minecraft:cherry_leaves";
-const VIDRO = "minecraft:glass_pane";
-const PORTA = "minecraft:cherry_door";
-const ALCAPAO = "minecraft:cherry_trapdoor";
-// Bancadas de trabalho (profissões dos aldeões), uma por casa em
-// rodízio determinístico: o aldeão reivindica a bancada livre e
-// ganha a profissão dela, igual a vila vanilla.
-const BANCADAS = [
-    "minecraft:composter",       // fazendeiro
-    "minecraft:smithing_table",  // ferreiro de ferramentas
-    "minecraft:cartography_table", // cartógrafo
-    "minecraft:lectern",         // bibliotecário
-    "minecraft:barrel",          // pescador
-    "minecraft:fletching_table", // flecheiro
-    "minecraft:stonecutter",     // pedreiro
-    "minecraft:grindstone",      // armeiro
-    "minecraft:loom"             // pastor
-];
+// ---------- Estruturas do Carlos (1.5.0) ----------
+// Coloca uma estrutura de estruturas-dados.js centrada em
+// (centroX, centroZ), girada `rotacao` quartos de volta horários
+// (ver girarPontoEstrutura/girarEstadosBloco em vilas-logica.js).
+//
+// Altura: a camada y=0 do modelo senta em baseY-1, no lugar da
+// grama da plataforma. Conferido modelo a modelo:
+// - Casa Pequena: piso de tábua em y=0 e porta em y=1 — limiar no
+//   mesmo nível do caminho (cascalho em baseY-1, anda-se em baseY).
+// - Casa Ferreiro: piso em y=1 e porta em y=2, mas o modelo já tem
+//   a própria escadinha na frente (grama y=0, escada y=1, patamar
+//   y=1) — caminho chega na grama da frente e sobe pelos degraus
+//   do Carlos.
+// - Igreja: piso em y=1, porta em y=2, degrau de escada de cerejeira
+//   em y=1 na frente e grama em y=0 — idem.
+// Ou seja: nenhum degrau extra do código; a entrada de cada modelo
+// já resolve a própria altura.
+//
+// Morador nasce dentro de casa, em ponto conferido na planta de
+// cada modelo (coordenada local contínua, pés no piso). Modelo novo
+// precisa de uma entrada aqui, senão a casa nasce sem morador.
+const MORADOR_POR_MODELO = {
+    casaPequena: [5.5, 1, 3.5],
+    casaFerreiro: [3.5, 2, 8.5]
+};
 
-// Direção de escada (weirdo_direction) para cada frente local:
-// frente -Z local; a escada do telhado sobe em direção à cumeeira.
-function escadaPara(rotacao, lado) {
-    // lado: "frente" (z mínimo local) sobe para +Z local;
-    //       "fundo" (z máximo local) sobe para -Z local;
-    //       "esquerda" (x mínimo) sobe para +X; "direita" para -X.
-    // weirdo_direction: 0=leste(+X) 1=oeste(-X) 2=sul(+Z) 3=norte(-Z)
-    const base = { frente: 2, fundo: 3, esquerda: 0, direita: 1 }[lado];
-    const ordem = [3, 0, 2, 1]; // norte -> leste -> sul -> oeste (giro horário visto de cima)
-    const idx = ordem.indexOf(base);
-    return { weirdo_direction: ordem[(idx + rotacao) % 4], upside_down_bit: false };
+function colocarEstrutura(c, chave, centroX, baseY, centroZ, rotacao) {
+    const est = ESTRUTURAS[chave];
+    const [sx, sy, sz] = est.tamanho;
+    const pegada = girarPontoEstrutura(0, 0, sx, sz, rotacao);
+    const minX = centroX - Math.floor(pegada.largura / 2);
+    const minZ = centroZ - Math.floor(pegada.profundidade / 2);
+    const y0 = baseY - 1;
+    // Fundação sob a pegada e limpeza do volume inteiro da
+    // estrutura (árvore/encosta não pode ficar dentro da casa; o
+    // ar do modelo não é colocado, então a limpeza é explícita).
+    c.caixa(minX, baseY - 6, minZ,
+        minX + pegada.largura - 1, baseY - 2, minZ + pegada.profundidade - 1,
+        "minecraft:dirt");
+    c.caixa(minX, baseY, minZ,
+        minX + pegada.largura - 1, baseY + sy, minZ + pegada.profundidade - 1,
+        "minecraft:air");
+    const blocos = est.blocos;
+    for (let i = 0; i < blocos.length; i += 4) {
+        const g = girarPontoEstrutura(blocos[i], blocos[i + 2], sx, sz, rotacao);
+        const [id, estados] = est.paleta[blocos[i + 3]];
+        c.por(minX + g.x, y0 + blocos[i + 1], minZ + g.z, id,
+            girarEstadosBloco(id, estados || undefined, rotacao));
+    }
+    for (const rec of est.recipientes) {
+        const g = girarPontoEstrutura(rec.pos[0], rec.pos[2], sx, sz, rotacao);
+        c.recipientes.push({
+            x: minX + g.x, y: y0 + rec.pos[1], z: minZ + g.z, itens: rec.itens
+        });
+    }
+    for (const ent of est.entidades) {
+        const g = girarVetorEstrutura(ent.pos[0], ent.pos[2], sx, sz, rotacao);
+        c.entidadesEstrutura.push({
+            id: ent.id,
+            x: minX + g.x, y: y0 + ent.pos[1], z: minZ + g.z,
+            // Yaw do Bedrock: giro horário da estrutura soma 90 por
+            // quarto de volta (norte -180 -> leste -90).
+            rotY: ent.rotY + rotacao * 90,
+            variante: ent.variante
+        });
+    }
+    const morador = MORADOR_POR_MODELO[chave];
+    if (morador) {
+        const g = girarVetorEstrutura(morador[0], morador[2], sx, sz, rotacao);
+        c.nascimentos.push({ x: minX + g.x, y: y0 + morador[1], z: minZ + g.z });
+    }
+    return { minX, minZ, pegada };
 }
 
-function portaPara(rotacao) {
-    // direction da porta: 0=leste 1=sul 2=oeste 3=norte (aproximado;
-    // se a versão discordar, o fallback coloca a porta pura).
-    return [3, 0, 1, 2][rotacao % 4];
-}
-
-// Constrói uma casa centrada em (cx, baseY, cz), frente virada para
-// a praça conforme `rotacao`. Coordenadas locais: frente = -Z.
-function construirCasa(c, modelo, cx, baseY, cz, rotacao, rng, indice = 0) {
-    const P = (lx, ly, lz, id, estados) => {
-        const r = rotacionar(lx, lz, rotacao);
-        c.por(cx + r.x, baseY + ly, cz + r.z, id, estados);
-    };
-    const caixaLocal = (x1, y1, z1, x2, y2, z2, id, estados) => {
-        for (let lx = Math.min(x1, x2); lx <= Math.max(x1, x2); lx++)
-            for (let ly = Math.min(y1, y2); ly <= Math.max(y1, y2); ly++)
-                for (let lz = Math.min(z1, z2); lz <= Math.max(z1, z2); lz++)
-                    P(lx, ly, lz, id, estados);
-    };
-
-    const dims = {
-        pequena: { w: 5, d: 5, h: 3 },
-        varanda: { w: 7, d: 6, h: 3 },
-        loja: { w: 7, d: 6, h: 3 },
-        torre: { w: 5, d: 5, h: 8 }
-    }[modelo];
-    const hx = Math.floor(dims.w / 2);
-    const hzMin = -Math.floor(dims.d / 2);
-    const hzMax = hzMin + dims.d - 1;
-    const h = dims.h;
-
-    // Fundação profunda (1.4.2): a avaliação aceita colina, então
-    // preenche 10 blocos embaixo do piso — casa em encosta fica
-    // apoiada em terra em vez de flutuar — e limpa o volume da
-    // casa (árvore, planta, encosta enterrando a parede).
-    caixaLocal(-hx, -10, hzMin, hx, -1, hzMax, "minecraft:dirt");
-    caixaLocal(-hx - 1, 0, hzMin - 1, hx + 1, h + 3, hzMax + 1, "minecraft:air");
-    // Piso de tábua de cerejeira
-    caixaLocal(-hx, 0, hzMin, hx, 0, hzMax, TABUA);
-
-    // Paredes: tábua, com troncos nos cantos
-    for (let ly = 1; ly <= h; ly++) {
-        for (let lx = -hx; lx <= hx; lx++) {
-            P(lx, ly, hzMin, TABUA);
-            P(lx, ly, hzMax, TABUA);
-        }
-        for (let lz = hzMin; lz <= hzMax; lz++) {
-            P(-hx, ly, lz, TABUA);
-            P(hx, ly, lz, TABUA);
-        }
-    }
-    for (const [lx, lz] of [[-hx, hzMin], [hx, hzMin], [-hx, hzMax], [hx, hzMax]]) {
-        caixaLocal(lx, 0, lz, lx, h, lz, TRONCO, { pillar_axis: "y" });
-    }
-
-    // Janelas (1.4.6, planoJanelas): nenhum painel colado na
-    // porta — bloco sólido entre janela e porta, senão o vidro
-    // não fecha. Peitoril de laje de cerejeira embaixo de cada
-    // painel, do lado de fora.
-    for (const jan of planoJanelas(modelo, dims.w, dims.d, h)) {
-        P(jan.lx, jan.ly, jan.lz, VIDRO);
-        const fora = { frente: [0, -1], fundo: [0, 1], esquerda: [-1, 0], direita: [1, 0] }[jan.parede];
-        P(jan.lx + fora[0], jan.ly - 1, jan.lz + fora[1], LAJE);
-    }
-
-    // Porta de cerejeira na frente de TODAS as casas (1.4.6: a
-    // loja também — aldeão precisa entrar para reivindicar cama
-    // e bancada; frente aberta com balcão não deixava).
-    P(0, 1, hzMin, PORTA,
-        { direction: portaPara(rotacao), door_hinge_bit: false, open_bit: false, upper_block_bit: false });
-    P(0, 2, hzMin, PORTA,
-        { direction: portaPara(rotacao), door_hinge_bit: false, open_bit: false, upper_block_bit: true });
-    if (modelo === "loja") {
-        // Toldo inclinado de escadas de cerejeira sobre a porta,
-        // apoiado em cercas — sem a laje gigante de antes.
-        for (let lx = -2; lx <= 2; lx++) {
-            P(lx, h + 1, hzMin - 1, ESCADA, escadaPara(rotacao, "frente"));
-        }
-        P(-2, h, hzMin - 1, CERCA);
-        P(2, h, hzMin - 1, CERCA);
-        // Vitrine: barris e baú ao lado da porta, por fora.
-        P(-hx, 1, hzMin - 1, "minecraft:barrel", { pillar_axis: "y" });
-        P(hx, 1, hzMin - 1, "minecraft:chest");
-    }
-
-    // Escada de cerejeira na porta (planoEscadaPorta): piso 1
-    // bloco acima do terreno não se entra pulando — aldeão
-    // também não. O caminho termina na base da escada.
-    for (const degrau of planoEscadaPorta(modelo, dims.d)) {
-        if (degrau.tipo === "escada") {
-            P(degrau.lx, degrau.ly, degrau.lz, ESCADA, escadaPara(rotacao, degrau.lado));
-        } else {
-            P(degrau.lx, degrau.ly, degrau.lz, LAJE);
-        }
-    }
-
-    // Varanda proporcional (1.4.6): deck de 2 de profundidade,
-    // postes de cerca até o beiral do telhado (sem cobertura de
-    // laje própria flutuando), grade nas laterais com abertura
-    // no meio para a escada.
-    if (modelo === "varanda") {
-        caixaLocal(-hx, 0, hzMin - 2, hx, 0, hzMin - 1, TABUA);
-        caixaLocal(-hx, -10, hzMin - 2, hx, -1, hzMin - 1, "minecraft:dirt");
-        for (const lx of [-hx, hx]) {
-            caixaLocal(lx, 1, hzMin - 2, lx, h + 1, hzMin - 2, CERCA);
-            P(lx, 1, hzMin - 1, CERCA); // grade lateral do deck
-        }
-        for (let lx = -hx; lx <= hx; lx++) {
-            if (lx === 0) continue; // abertura da escada
-            P(lx, 1, hzMin - 2, CERCA);
-        }
-        P(0, h, hzMin - 2, "minecraft:lantern", { hanging_bit: true });
-    }
-
-    // Telhado pelo plano puro (planoTelhado em vilas-logica.js):
-    // TODAS as fileiras entre beiral e cumeeira têm célula. A
-    // 1.4.2 só colocava beiral + fileira da parede + cumeeira e as
-    // fileiras internas faltavam — telhado com buracos. Estados de
-    // escada do Bedrock: weirdo_direction + upside_down_bit; laje
-    // pura já nasce embaixo (bottom), que é o que o telhado quer.
-    for (const cel of planoTelhado(modelo, dims.w, dims.d, h)) {
-        if (cel.tipo === "escada") {
-            P(cel.lx, cel.ly, cel.lz, ESCADA, escadaPara(rotacao, cel.lado));
-        } else if (cel.tipo === "laje") {
-            P(cel.lx, cel.ly, cel.lz, LAJE);
-        } else {
-            P(cel.lx, cel.ly, cel.lz, TABUA);
-        }
-    }
-    if (modelo === "torre") {
-        // Piso do topo + grade da varanda (o telhado-pirâmide veio
-        // do plano acima; a grade fica fora dele de propósito).
-        caixaLocal(-hx, h + 1, hzMin, hx, h + 1, hzMax, TABUA);
-        for (let lx = -hx - 1; lx <= hx + 1; lx++) {
-            P(lx, h + 2, hzMin - 1, CERCA);
-            P(lx, h + 2, hzMax + 1, CERCA);
-        }
-        for (let lz = hzMin - 1; lz <= hzMax + 1; lz++) {
-            P(-hx - 1, h + 2, lz, CERCA);
-            P(hx + 1, h + 2, lz, CERCA);
-        }
-        for (const [lx, lz] of [[-hx - 1, hzMin - 1], [hx + 1, hzMin - 1], [-hx - 1, hzMax + 1], [hx + 1, hzMax + 1]]) {
-            P(lx, h + 3, lz, "minecraft:lantern", { hanging_bit: false });
-        }
-        P(0, h + 6, 0, TRONCO_DESCASCADO, { pillar_axis: "y" });
-        P(0, h + 7, 0, "minecraft:lantern", { hanging_bit: false });
-        // Escada interna até o topo
-        for (let ly = 1; ly <= h + 1; ly++) {
-            P(hx - 1, ly, hzMax - 1, "minecraft:ladder", { facing_direction: 4 });
-        }
-        caixaLocal(hx - 1, h + 1, hzMax - 1, hx - 1, h + 1, hzMax - 1, "minecraft:air");
-    }
-
-    // Interior de vila normal (1.4.6): cama de verdade (aldeão
-    // reivindica para dormir/morar), bancada de trabalho (dá a
-    // profissão), mesa e cadeira de cerejeira, lamparina.
-    // Cama: pé em hzMax-2, cabeceira em hzMax-1 (direction gira
-    // com a casa; fallback coloca a cama pura).
-    const dirCama = [0, 1, 2, 3][rotacao % 4];
-    P(-hx + 1, 1, hzMax - 2, "minecraft:bed",
-        { color: 6, head_piece_bit: false, direction: dirCama });
-    P(-hx + 1, 1, hzMax - 1, "minecraft:bed",
-        { color: 6, head_piece_bit: true, direction: dirCama });
-    P(0, h, 0, "minecraft:lantern", { hanging_bit: true });
-    const bancada = BANCADAS[indice % BANCADAS.length];
-    P(hx - 1, 1, hzMax - 1, bancada,
-        bancada === "minecraft:barrel" ? { pillar_axis: "y" } : undefined);
-    if (modelo === "loja") {
-        P(hx - 1, 2, hzMax - 1, "minecraft:barrel", { pillar_axis: "y" });
-        P(-hx + 1, 1, hzMin + 1, "minecraft:chest");
-        P(hx - 1, 1, hzMin + 1, "minecraft:crafting_table");
-    } else if (modelo !== "torre") {
-        // Mesinha: cerca + placa de pressão de cerejeira, cadeira
-        // de escada de cerejeira virada para ela.
-        P(-hx + 1, 1, hzMin + 1, CERCA);
-        P(-hx + 1, 2, hzMin + 1, "minecraft:cherry_pressure_plate");
-        P(-hx + 2, 1, hzMin + 1, ESCADA, escadaPara(rotacao, "esquerda"));
-    }
-
-    // Pétalas rosas na frente da casa
-    for (let i = 0; i < 4; i++) {
-        const lx = Math.floor((rng() * 2 - 1) * hx);
-        // No chão (ly 0 = sobre o terreno); na varanda, sobre o deck.
-        P(lx, modelo === "varanda" ? 1 : 0, hzMin - 1 - Math.floor(rng() * 2), "minecraft:pink_petals");
-    }
-
-    // Morador(es): um por casa, dois na loja — aldeão normal
-    // quase sempre; Perigo só no sorteio raro (sorteioMoradores,
-    // aplicado em construirVila sobre esta lista).
-    const moradores = modelo === "loja" ? 2 : 1;
-    for (let i = 0; i < moradores; i++) {
-        const r = rotacionar(i === 0 ? 0 : 1, 0, rotacao);
-        c.nascimentos.push({ x: cx + r.x + 0.5, y: baseY + 1, z: cz + r.z + 0.5 });
-    }
-    // Ponto da porta (para o caminho até a praça)
-    const porta = rotacionar(0, modelo === "varanda" ? hzMin - 4 : hzMin - 2, rotacao);
-    return { portaX: cx + porta.x, portaZ: cz + porta.z };
+// Ponto logo fora da porta (onde o caminho de cascalho termina),
+// na mesma geometria de colocarEstrutura, sem construir nada.
+function pontoForaDaPorta(chave, centroX, centroZ, rotacao) {
+    const est = ESTRUTURAS[chave];
+    const [sx, , sz] = est.tamanho;
+    const pegada = girarPontoEstrutura(0, 0, sx, sz, rotacao);
+    const minX = centroX - Math.floor(pegada.largura / 2);
+    const minZ = centroZ - Math.floor(pegada.profundidade / 2);
+    const foraLocal = est.frente === "-z"
+        ? { x: est.porta[0], z: -1 }
+        : { x: est.porta[0], z: sz };
+    const g = girarPontoEstrutura(foraLocal.x, foraLocal.z, sx, sz, rotacao);
+    return { x: minX + g.x, z: minZ + g.z };
 }
 
 function construirCerejeira(c, x, baseY, z, rng) {
@@ -716,7 +580,7 @@ function construirCerejeira(c, x, baseY, z, rng) {
 function construirPoste(c, x, baseY, z) {
     c.por(x, baseY, z, CERCA);
     c.por(x, baseY + 1, z, CERCA);
-    c.por(x, baseY + 2, z, "minecraft:lantern", { hanging_bit: false });
+    c.por(x, baseY + 2, z, "minecraft:lantern", { hanging: false });
 }
 
 // Caminho de cascalho (2 de largura) da praça até a porta da casa,
@@ -733,38 +597,6 @@ function construirCaminho(c, x1, z1, x2, z2, baseY, rng) {
             c.caixa(x + dx, baseY, z + dz, x + dx, baseY + 2, z + dz, "minecraft:air");
         }
     }
-}
-
-// Plantação de vila normal (1.4.6): canteiros de terra arada com
-// cultivo, água no meio, cerca de cerejeira em volta com portão,
-// composteira (bancada do fazendeiro) e fardos de feno.
-function construirPlantacao(c, cx, baseY, cz, rng) {
-    const cultivos = ["minecraft:wheat", "minecraft:carrots",
-        "minecraft:potatoes", "minecraft:beetroot"];
-    const cultivo = cultivos[Math.floor(rng() * cultivos.length)];
-    for (let dx = -3; dx <= 3; dx++) {
-        for (let dz = -3; dz <= 3; dz++) {
-            const borda = Math.abs(dx) === 3 || Math.abs(dz) === 3;
-            c.caixa(cx + dx, baseY - 6, cz + dz, cx + dx, baseY - 2, cz + dz, "minecraft:dirt");
-            if (borda) {
-                c.por(cx + dx, baseY - 1, cz + dz, "minecraft:grass_block");
-                if (!(dz === -3 && dx === 0)) {
-                    c.por(cx + dx, baseY, cz + dz, CERCA);
-                } else {
-                    c.por(cx + dx, baseY, cz + dz, "minecraft:cherry_fence_gate");
-                }
-            } else if (dx === 0 && dz === 0) {
-                c.por(cx + dx, baseY - 1, cz + dz, "minecraft:water");
-                c.por(cx + dx, baseY, cz + dz, LAJE);
-            } else {
-                c.por(cx + dx, baseY - 1, cz + dz, "minecraft:farmland");
-                c.por(cx + dx, baseY, cz + dz, cultivo);
-            }
-        }
-    }
-    c.por(cx + 4, baseY, cz + 3, "minecraft:composter");
-    c.por(cx - 4, baseY, cz + 3, "minecraft:hay_block", { pillar_axis: "y" });
-    c.por(cx - 4, baseY + 1, cz + 3, "minecraft:hay_block", { pillar_axis: "y" });
 }
 
 // Chão sólido natural: a plataforma não precisa reescrever.
@@ -825,6 +657,13 @@ function construirVila(dim, candidata, baseY, ilha = false, opcoes = {}) {
     const c = new Construtor(dim);
     const cx = candidata.x;
     const cz = candidata.z;
+    // Layout 1.5.0: igreja centrada um pouco ao norte do centro da
+    // vila (pegada 7x11, frente +Z), praça logo ao sul dela e as 6
+    // casas em anel de raio ~25 ao redor do centro.
+    const igrejaX = cx;
+    const igrejaZ = cz - 3;
+    const pracaX = cx;
+    const pracaZ = cz + 9;
 
     // Terreno primeiro: a vila sempre senta em terra gerada.
     // Na construção em fases a plataforma vai num Construtor
@@ -833,82 +672,83 @@ function construirVila(dim, candidata, baseY, ilha = false, opcoes = {}) {
         construirPlataforma(c, cx, baseY, cz, ilha, opcoes.forcarPlataforma);
     }
 
-    // Praça central: disco de cascalho com fonte de tronco de cerejeira
+    // Cerejeiras decorativas entre as casas (antes de praça/
+    // caminhos/estruturas, que vencem onde encostam; longe da
+    // praça para não nascer árvore no meio dela).
+    for (let i = 0; i < plano.casas.length; i++) {
+        const ang = plano.casas[i].angulo + Math.PI / plano.casas.length;
+        const tx = cx + Math.round(Math.cos(ang) * 16);
+        const tz = cz + Math.round(Math.sin(ang) * 16);
+        if (Math.hypot(tx - pracaX, tz - pracaZ) < 9) continue;
+        construirCerejeira(c, tx, baseY, tz, rng);
+    }
+
+    // Praça em frente à igreja: disco de cascalho com fonte de
+    // tronco de cerejeira, sino (ponto de encontro dos aldeões) e
+    // postes nos cantos.
     for (let dx = -6; dx <= 6; dx++) {
         for (let dz = -6; dz <= 6; dz++) {
             if (dx * dx + dz * dz > 42) continue;
-            c.caixa(cx + dx, baseY - 8, cz + dz, cx + dx, baseY - 2, cz + dz, "minecraft:dirt");
-            c.por(cx + dx, baseY - 1, cz + dz, rng() < 0.75 ? "minecraft:gravel" : TABUA);
-            c.por(cx + dx, baseY, cz + dz, "minecraft:air");
-            c.por(cx + dx, baseY + 1, cz + dz, "minecraft:air");
-            c.por(cx + dx, baseY + 2, cz + dz, "minecraft:air");
+            c.caixa(pracaX + dx, baseY - 8, pracaZ + dz,
+                pracaX + dx, baseY - 2, pracaZ + dz, "minecraft:dirt");
+            c.por(pracaX + dx, baseY - 1, pracaZ + dz,
+                rng() < 0.75 ? "minecraft:gravel" : TABUA);
+            c.por(pracaX + dx, baseY, pracaZ + dz, "minecraft:air");
+            c.por(pracaX + dx, baseY + 1, pracaZ + dz, "minecraft:air");
+            c.por(pracaX + dx, baseY + 2, pracaZ + dz, "minecraft:air");
         }
     }
-    // Fonte: anel de tronco descascado com água e lamparina no meio
     for (let dx = -1; dx <= 1; dx++) {
         for (let dz = -1; dz <= 1; dz++) {
             if (dx === 0 && dz === 0) continue;
-            c.por(cx + dx, baseY, cz + dz, TRONCO_DESCASCADO, { pillar_axis: "y" });
+            c.por(pracaX + dx, baseY, pracaZ + dz, TRONCO_DESCASCADO, { pillar_axis: "y" });
         }
     }
-    c.por(cx, baseY, cz, "minecraft:water");
-    c.por(cx, baseY + 1, cz, CERCA);
-    c.por(cx, baseY + 2, cz, "minecraft:lantern", { hanging_bit: false });
-    // Sino da vila (1.4.6) num poste de tronco na borda da praça:
-    // ponto de encontro dos aldeões, igual à vila vanilla.
-    c.por(cx + 4, baseY, cz, TRONCO, { pillar_axis: "y" });
-    c.por(cx + 4, baseY + 1, cz, TRONCO, { pillar_axis: "y" });
-    c.por(cx + 4, baseY + 2, cz, "minecraft:bell");
+    c.por(pracaX, baseY, pracaZ, "minecraft:water");
+    c.por(pracaX, baseY + 1, pracaZ, CERCA);
+    c.por(pracaX, baseY + 2, pracaZ, "minecraft:lantern", { hanging: false });
+    c.por(pracaX + 4, baseY, pracaZ, TRONCO, { pillar_axis: "y" });
+    c.por(pracaX + 4, baseY + 1, pracaZ, TRONCO, { pillar_axis: "y" });
+    c.por(pracaX + 4, baseY + 2, pracaZ, "minecraft:bell");
     for (const [dx, dz] of [[-6, -6], [6, -6], [-6, 6], [6, 6]]) {
-        construirPoste(c, cx + dx, baseY, cz + dz);
+        construirPoste(c, pracaX + dx, baseY, pracaZ + dz);
     }
 
-    // Cerejeiras decorativas entre as casas (antes das casas, para a
-    // limpeza do volume da casa não deixar folha dentro dela)
-    for (let i = 0; i < plano.casas.length; i++) {
-        const ang = plano.casas[i].angulo + Math.PI / plano.casas.length;
-        const raio = 14 + Math.floor(rng() * 6);
-        construirCerejeira(c,
-            cx + Math.round(Math.cos(ang) * raio), baseY,
-            cz + Math.round(Math.sin(ang) * raio), rng);
-    }
-
-    // Plantações entre a praça e as casas (antes dos caminhos,
-    // que podem passar na borda sem apagar o canteiro).
-    for (const angFarm of [plano.casas[0].angulo + Math.PI / plano.casas.length,
-                           plano.casas[0].angulo + Math.PI + Math.PI / plano.casas.length]) {
-        construirPlantacao(c,
-            cx + Math.round(Math.cos(angFarm) * 13), baseY,
-            cz + Math.round(Math.sin(angFarm) * 13), rng);
-    }
-
-    // Caminhos primeiro, casas por cima: assim o caminho nunca apaga
-    // a porta/parede da casa (último bloco na posição vence).
+    // Caminhos primeiro, estruturas por cima: assim o caminho
+    // nunca apaga porta/parede (último bloco na posição vence).
+    // Da praça até logo fora da porta de cada casa, e da porta da
+    // igreja até a praça.
     const posicoes = plano.casas.map((casa) => ({
         casa,
         hx: cx + Math.round(Math.cos(casa.angulo) * casa.raio),
         hz: cz + Math.round(Math.sin(casa.angulo) * casa.raio)
     }));
+    const foraIgreja = pontoForaDaPorta("igreja", igrejaX, igrejaZ, plano.igreja.rotacao);
+    construirCaminho(c, foraIgreja.x, foraIgreja.z, pracaX, pracaZ - 5, baseY, rng);
     for (const { casa, hx, hz } of posicoes) {
-        const profundidade = casa.modelo === "pequena" || casa.modelo === "torre" ? 5 : 6;
-        const porta = rotacionar(0,
-            casa.modelo === "varanda" ? -Math.floor(profundidade / 2) - 4
-                                      : -Math.floor(profundidade / 2) - 2,
-            casa.rotacao);
+        const fora = pontoForaDaPorta(casa.modelo, hx, hz, casa.rotacao);
+        const dx = fora.x - pracaX;
+        const dz = fora.z - pracaZ;
+        const dist = Math.hypot(dx, dz) || 1;
         construirCaminho(c,
-            cx + Math.round(Math.cos(casa.angulo) * 5),
-            cz + Math.round(Math.sin(casa.angulo) * 5),
-            hx + porta.x, hz + porta.z, baseY, rng);
-        // Poste no meio do caminho
-        construirPoste(c,
-            cx + Math.round(Math.cos(casa.angulo) * (casa.raio / 2)) + 2,
-            baseY,
-            cz + Math.round(Math.sin(casa.angulo) * (casa.raio / 2)));
+            pracaX + Math.round((dx / dist) * 5),
+            pracaZ + Math.round((dz / dist) * 5),
+            fora.x, fora.z, baseY, rng);
+        // Poste no meio do caminho, fora da praça.
+        const posteX = Math.round((pracaX + fora.x) / 2) + 2;
+        const posteZ = Math.round((pracaZ + fora.z) / 2);
+        if (Math.hypot(posteX - pracaX, posteZ - pracaZ) > 7) {
+            construirPoste(c, posteX, baseY, posteZ);
+        }
     }
-    posicoes.forEach(({ casa, hx, hz }, i) => {
-        construirCasa(c, casa.modelo, hx, baseY, hz, casa.rotacao, rng, i);
-    });
-    // Quem mora: aldeão normal quase sempre, Perigo raro (15%).
+
+    // Igreja e casas: estruturas do Carlos, frente para o centro.
+    colocarEstrutura(c, "igreja", igrejaX, baseY, igrejaZ, plano.igreja.rotacao);
+    for (const { casa, hx, hz } of posicoes) {
+        colocarEstrutura(c, casa.modelo, hx, baseY, hz, casa.rotacao);
+    }
+    // Quem mora: um por casa, aldeão normal quase sempre, Perigo
+    // raro (15%) — sorteio determinístico da semente da vila.
     const tipos = sorteioMoradores(candidata.semente, c.nascimentos.length);
     c.nascimentos.forEach((n, i) => { n.tipo = tipos[i]; });
 
@@ -996,6 +836,52 @@ function nascerMoradores(dim, construtor, nomeVila) {
     return { aldeoes, perigos, total: aldeoes + perigos };
 }
 
+// Preenche baús/defumadores/alto-fornos das estruturas com o
+// conteúdo que o Carlos deixou neles, depois que os blocos já
+// foram colocados. Conteúdo interno de trouxinha e Damage de item
+// (ex.: mapa vazio) não são reproduzidos: ItemStack nasce padrão.
+function preencherRecipientes(dim, construtor) {
+    let itens = 0;
+    for (const rec of construtor.recipientes) {
+        try {
+            const bloco = dim.getBlock({ x: rec.x, y: rec.y, z: rec.z });
+            const container = bloco &&
+                bloco.getComponent("minecraft:inventory") &&
+                bloco.getComponent("minecraft:inventory").container;
+            if (!container) continue;
+            for (const [slot, id, quantidade] of rec.itens) {
+                try {
+                    container.setItem(slot, new ItemStack(id, quantidade));
+                    itens++;
+                } catch (e) { /* item/slot recusado: resto do baú continua */ }
+            }
+        } catch (e) { reportarErro("vila:preencher_recipiente", e); }
+    }
+    return itens;
+}
+
+// Entidades que vieram dentro dos modelos: almofadas das casas e o
+// gato da igreja. A cor/variante da almofada não dá para setar via
+// script (sem componente acessível), então ela nasce padrão; o
+// gato nasce sem dono, igual ao modelo. Aldeão de dentro do modelo
+// não vem (ver gerar_estruturas.py): morador é do sorteio.
+function nascerEntidadesEstrutura(dim, construtor) {
+    let nascidas = 0;
+    for (const ent of construtor.entidadesEstrutura) {
+        const pos = { x: ent.x, y: ent.y, z: ent.z };
+        try {
+            dim.spawnEntity(ent.id, pos, { initialRotation: ent.rotY });
+            nascidas++;
+        } catch (e) {
+            try {
+                dim.spawnEntity(ent.id, pos);
+                nascidas++;
+            } catch (err) { reportarErro("vila:nascer_entidade_estrutura", err); }
+        }
+    }
+    return nascidas;
+}
+
 // Tenta gerar a vila de uma região (jogador chegou perto do ponto
 // atual). Pontos rejeitados pelo terreno avançam a fila e o
 // marcador do mapa passa a apontar para o próximo ponto, com aviso
@@ -1058,6 +944,8 @@ function tentarGerarVila(dim, regiaoX, regiaoZ) {
                 regioesEmConstrucao.delete(chave);
                 vila.terraformada = true;
                 salvarRegistro();
+                preencherRecipientes(dim, construtor);
+                nascerEntidadesEstrutura(dim, construtor);
                 const moradores = nascerMoradores(dim, construtor, nome);
                 for (const p of world.getPlayers()) {
                     p.sendMessage(`§d§l[Vila do Perigo] §f${nome} construída em (${vila.x}, ${vila.y}, ${vila.z}) — plataforma: ${stats.aplicados} blocos aplicados, ${stats.pulados} pulados, ${stats.falhas} falhas; chão seco ${verificacao.secos}/${verificacao.total}; ${moradores.aldeoes} aldeões morando lá${moradores.perigos > 0 ? ` e ${moradores.perigos} Perigo infiltrado` : ""}, tudo caiu do caminhão! 🌸`);
@@ -1148,7 +1036,7 @@ function verificarVilasInundadas(dim, player) {
         }
         // Moradores antigos saem para não duplicar com os novos.
         try {
-            for (const tipo of ["perigo:villager", "minecraft:villager_v2"])
+            for (const tipo of ["perigo:villager", "minecraft:villager_v2", "minecraft:cushion"])
             for (const e of dim.getEntities({
                 type: tipo,
                 location: { x: vila.x, y: baseY, z: vila.z },
@@ -1165,6 +1053,8 @@ function verificarVilasInundadas(dim, player) {
                 vilasReconstruindo.delete(chave);
                 vila.terraformada = true;
                 salvarRegistro();
+                preencherRecipientes(dim, construtor);
+                nascerEntidadesEstrutura(dim, construtor);
                 const moradores = nascerMoradores(dim, construtor, vila.nome);
                 for (const p of world.getPlayers()) {
                     p.sendMessage(`§d§l[Vila do Perigo] §f${vila.nome} reconstruída em terra firme (${vila.x}, ${vila.y}, ${vila.z}) — plataforma: ${stats.aplicados} aplicados, ${stats.pulados} pulados, ${stats.falhas} falhas; chão seco ${verificacao.secos}/${verificacao.total}; ${moradores.aldeoes} aldeões de volta${moradores.perigos > 0 ? ` e ${moradores.perigos} Perigo infiltrado` : ""}, sem inundação! 🌸`);

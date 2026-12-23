@@ -97,35 +97,40 @@ export function candidataDaRegiao(regiaoX, regiaoZ, tentativa = 0, sal = 0) {
     };
 }
 
-// Plano da vila: quantas casas, de que modelo, em que ângulo/raio e
-// com que rotação. Determinístico a partir da semente da região.
+// Plano da vila (1.5.0): as casas não são mais desenhadas por
+// código — são as estruturas que o Carlos construiu à mão
+// (estruturas-dados.js). Igreja no centro, frente para +Z (sul),
+// praça em frente a ela, e 6 casas em anel de raio ~25 alternando
+// Casa Pequena e Casa Ferreiro, frente (lado da porta) virada
+// para o centro/praça. Determinístico a partir da semente.
+export const MODELOS_CASA = ["casaPequena", "casaFerreiro"];
 export function planoDaVila(semente) {
     const rng = rngDaSemente(semente);
-    const quantidade = 5 + Math.floor(rng() * 5); // 5 a 9 casas
-    const modelos = ["loja"]; // toda vila tem a lojinha do Perigo
-    if (quantidade >= 6) modelos.push("torre");
-    while (modelos.length < quantidade) {
-        const sorteio = rng();
-        modelos.push(sorteio < 0.45 ? "pequena" : sorteio < 0.8 ? "varanda" : "pequena");
-    }
-    // Embaralha mantendo a loja e a torre em posições sorteadas.
-    for (let i = modelos.length - 1; i > 0; i--) {
-        const j = Math.floor(rng() * (i + 1));
-        [modelos[i], modelos[j]] = [modelos[j], modelos[i]];
-    }
+    const quantidade = 6;
+    const fase = Math.floor(rng() * 2); // qual modelo começa o anel
     const anguloBase = rng() * Math.PI * 2;
-    const casas = modelos.map((modelo, i) => {
-        const angulo = anguloBase + (i / quantidade) * Math.PI * 2 + (rng() - 0.5) * 0.25;
-        const raio = 21 + Math.floor(rng() * 8); // 21 a 28 da praça
-        // Rotação cardinal (0-3) com a frente da casa virada para a praça.
+    const casas = [];
+    for (let i = 0; i < quantidade; i++) {
+        const modelo = MODELOS_CASA[(i + fase) % 2];
+        // Jitter pequeno: casa de 11 de largura a raio 25 ocupa
+        // ~26 graus do anel de 60; jitter grande encostaria uma
+        // casa na outra.
+        const angulo = anguloBase + (i / quantidade) * Math.PI * 2 + (rng() - 0.5) * 0.12;
+        const raio = 24 + Math.floor(rng() * 3); // 24 a 26 do centro
+        // Rotação cardinal (0-3) com a frente da casa virada para
+        // o centro: frente desejada = vetor casa -> centro.
+        // Índices de frente, giro horário visto de cima:
+        // 0 = -Z (norte), 1 = +X (leste), 2 = +Z (sul), 3 = -X.
         const frenteX = -Math.cos(angulo);
         const frenteZ = -Math.sin(angulo);
         const rotacao = Math.abs(frenteX) > Math.abs(frenteZ)
             ? (frenteX > 0 ? 1 : 3)
             : (frenteZ > 0 ? 2 : 0);
-        return { modelo, angulo, raio, rotacao };
-    });
-    return { quantidade, casas };
+        casas.push({ modelo, angulo, raio, rotacao });
+    }
+    // Igreja: modelo já nasce com a frente para +Z e fica assim
+    // (rotação 0), praça ao sul dela.
+    return { quantidade, casas, igreja: { modelo: "igreja", rotacao: 0 } };
 }
 
 // Rotaciona coordenadas locais da casa (frente = -Z local) para o mundo.
@@ -140,7 +145,106 @@ export function rotacionar(lx, lz, rotacao) {
 }
 
 
+// ---------- Rotação de estrutura do Carlos (1.5.0, puro) ----------
+// Gira um ponto local (x, z) dentro da caixa sx x sz da estrutura.
+// rotacao é o giro horário visto de cima, consistente com
+// rotacionar(): 0 frente -Z, 1 frente +X, 2 frente +Z, 3 frente -X
+// (para modelo cuja frente é -Z; a Igreja, frente +Z, usa rotacao 0
+// para continuar virada para o sul). Devolve também as dimensões da
+// pegada já girada. Girar 4x volta exatamente ao ponto original.
+export function girarPontoEstrutura(x, z, sx, sz, rotacao) {
+    switch (((rotacao % 4) + 4) % 4) {
+        case 1: return { x: sz - 1 - z, z: x, largura: sz, profundidade: sx };
+        case 2: return { x: sx - 1 - x, z: sz - 1 - z, largura: sx, profundidade: sz };
+        case 3: return { x: z, z: sx - 1 - x, largura: sz, profundidade: sx };
+        default: return { x, z, largura: sx, profundidade: sz };
+    }
+}
+
+// Gira um vetor/direção local (para entidade e ponto de nascimento,
+// coordenadas contínuas, sem o -1 da grade de blocos).
+export function girarVetorEstrutura(x, z, sx, sz, rotacao) {
+    switch (((rotacao % 4) + 4) % 4) {
+        case 1: return { x: sz - z, z: x, largura: sz, profundidade: sx };
+        case 2: return { x: sx - x, z: sz - z, largura: sx, profundidade: sz };
+        case 3: return { x: z, z: sx - x, largura: sz, profundidade: sx };
+        default: return { x, z, largura: sx, profundidade: sz };
+    }
+}
+
+// Sequências de giro horário (visto de cima) de cada convenção de
+// direção presente nos modelos. Conferido nas posições reais:
+// - weirdo_direction (escada): 0=leste 1=oeste 2=sul 3=norte; a
+//   escada da frente do telhado da Casa Pequena (z mínimo) tem 2
+//   (sobe para +Z, rumo à cumeeira). Giro: norte->leste->sul->oeste.
+// - direction de cama: cabeceira em relação ao pé — Casa Pequena
+//   direction=1 com cabeceira a oeste do pé; Casa Ferreiro
+//   direction=0 com cabeceira ao sul do pé. Logo 0=sul, 1=oeste,
+//   2=norte, 3=leste e o giro horário soma 1 (sul->oeste->norte).
+// - direction de alçapão: lado da parede onde ele está pendurado —
+//   parede -X tem 1, +X tem 0, +Z tem 2, -Z tem 3 (amostras nas
+//   três estruturas). Giro horário: leste(0)->sul(2)->oeste(1)->
+//   norte(3), ou seja, convenção diferente da cama!
+// - facing_direction (escada de mão): 2=norte 3=sul 4=oeste
+//   5=leste (0/1 são baixo/cima e não giram). A escada da Igreja em
+//   x=4 tem 4 (oeste, encostada na parede leste).
+// - minecraft:cardinal_direction: string, gira norte->leste->sul->
+//   oeste (portas e bancadas).
+// - pillar_axis: x<->z em giro ímpar, y fica.
+// - conexões (cerca/painel/parede): o valor do lado norte vai para
+//   o leste no giro 1, e assim por diante.
+// - minecraft:corner (escada de canto): left/right é relativo ao
+//   sentido da escada; rotação (sem espelho) preserva — não mexe.
+// O resto (open_bit, upside_down_bit, vertical_half, hanging,
+// attachment...) não depende de direção e passa direto. Se algum
+// estado não existir na versão, o fallback de bloco puro em
+// vilas.js já cobre.
+const GIRO_CARDEAL = { north: "east", east: "south", south: "west", west: "north" };
+const GIRO_WEIRDO = [3, 0, 2, 1];       // norte, leste, sul, oeste
+const GIRO_ALCAPAO = [0, 2, 1, 3];      // leste, sul, oeste, norte
+const GIRO_FACING = [2, 5, 3, 4];       // norte, leste, sul, oeste
+const LADOS = ["north", "east", "south", "west"];
+
+export function girarEstadosBloco(id, estados, rotacao) {
+    if (!estados) return undefined;
+    const rot = ((rotacao % 4) + 4) % 4;
+    if (rot === 0) return estados;
+    const saida = { ...estados };
+    for (const [nome, valor] of Object.entries(estados)) {
+        if (nome === "minecraft:cardinal_direction" && GIRO_CARDEAL[valor]) {
+            let v = valor;
+            for (let i = 0; i < rot; i++) v = GIRO_CARDEAL[v];
+            saida[nome] = v;
+        } else if (nome === "weirdo_direction") {
+            saida[nome] = GIRO_WEIRDO[(GIRO_WEIRDO.indexOf(valor) + rot) % 4];
+        } else if (nome === "direction") {
+            saida[nome] = id.endsWith("_trapdoor")
+                ? GIRO_ALCAPAO[(GIRO_ALCAPAO.indexOf(valor) + rot) % 4]
+                : (valor + rot) % 4; // cama
+        } else if (nome === "facing_direction" && GIRO_FACING.includes(valor)) {
+            saida[nome] = GIRO_FACING[(GIRO_FACING.indexOf(valor) + rot) % 4];
+        } else if (nome === "pillar_axis" && valor !== "y") {
+            saida[nome] = rot % 2 === 1 ? (valor === "x" ? "z" : "x") : valor;
+        }
+    }
+    // Conexões laterais: cada lado recebe o valor do lado que,
+    // girando horário, cai nele (norte -> leste -> sul -> oeste).
+    for (const prefixo of ["minecraft:connection_", "wall_connection_type_"]) {
+        const valores = LADOS.map((lado) => estados[prefixo + lado]);
+        if (valores.every((v) => v === undefined)) continue;
+        LADOS.forEach((lado, i) => {
+            const origem = valores[(((i - rot) % 4) + 4) % 4];
+            if (origem === undefined) delete saida[prefixo + lado];
+            else saida[prefixo + lado] = origem;
+        });
+    }
+    return saida;
+}
+
 // ---------- Plano do telhado (puro, testável com Node) ----------
+// Legado das casas desenhadas por código (até a 1.4.6): mantido
+// porque é lógica pura testada e pode servir de novo; a 1.5.0
+// constrói as estruturas do Carlos e não chama mais isto.
 // Retorna TODAS as células do telhado de uma casa: { lx, ly, lz,
 // tipo: "escada"|"laje"|"tabua", lado }. A 1.4.2 só colocava as
 // escadas da borda (beiral + fileira da parede) e a cumeeira de
